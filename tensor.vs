@@ -1,5 +1,4 @@
-/// N-dimensional arrays on any `gpu.Device`: Metal, CUDA, or the CPU
-/// (`proposed_tensor.md`).
+/// N-dimensional arrays on any `gpu.Device`: Metal, CUDA, or the CPU.
 ///
 /// ```vertex
 /// import "tensor"
@@ -12,11 +11,9 @@
 /// println("{y}")
 /// ```
 ///
-/// Phase T0: contiguous tensors with broadcasting, element-wise arithmetic
-/// and math, `sum` / `max` / `mean` over every axis or the last one, and a
-/// naive `matmul`. Each op waits for its kernel (`launchBlocking`), and a
-/// device error in an operator panics; phase T2 makes ops asynchronous with
-/// deferred errors (§6).
+/// Contiguous tensors with broadcasting, element-wise arithmetic and math,
+/// reductions over every axis or one, and `matmul`. Each op waits for its
+/// kernel (`launchBlocking`), and a device error in an operator panics.
 package tensor
 
 import "gpu"
@@ -69,8 +66,7 @@ public func defaultDevice() -> &static gpu.Device {
     })
 }
 
-/// Panics on a device error. Operators can't return `Result`; phase T2
-/// defers these errors to the next read instead (`proposed_tensor.md` §6.3).
+/// Panics on a device error, since operators can't return `Result`.
 func check(r: gpu.Result<()>) {
     if let Err(e) = r {
         panic("tensor: device error: {:?}", e)
@@ -250,7 +246,7 @@ implement<T: Element> Tensor<T> {
     }
 
     /// The same elements with another shape of the same size. Free when the
-    /// tensor is contiguous (always, in phase T0). Panics if the sizes differ.
+    /// tensor is contiguous, as every tensor is today. Panics if the sizes differ.
     public func reshape(self, shape: &[uint]) -> Tensor<T> {
         let shape = Shape.new(shape)
         if shape.numel() != self.numel() {
@@ -261,7 +257,7 @@ implement<T: Element> Tensor<T> {
     }
 
     /// This tensor read as `shape`, which it broadcasts to: a copy, since
-    /// phase T0 tensors own contiguous memory (views come in phase T1).
+    /// tensors own contiguous memory.
     public func broadcastTo(&self, shape: &[uint]) -> Tensor<T> {
         let shape = Shape.new(shape)
         let l = self.layout.broadcastTo(&shape)

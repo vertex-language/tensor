@@ -16,8 +16,7 @@ public trait UnaryOp<T: Element> {
 }
 
 /// An element-wise operation on two operands of the same type, with a
-/// result of that type. (Comparisons, returning `bool` stored as `uint8`,
-/// get their own trait and kernel in phase T1.)
+/// result of that type.
 public trait BinaryOp<T: Element> {
     func apply(a: T.Storage, b: T.Storage) -> T.Storage
 }
@@ -91,8 +90,7 @@ kernel func scalarLeftK<T: Element, Op: BinaryOp<T>>(s: T.Storage, a: &[T.Storag
 
 /// Reduces each row of `[rows, cols]`, read through `la` (the input's
 /// layout with the reduced axis moved last): out[r] combines elements
-/// `r * cols ..< (r + 1) * cols`. One thread per row: phase T0's simple
-/// form. Phase T2 gives each row a group and subgroup sums.
+/// `r * cols ..< (r + 1) * cols`, one thread per row.
 @groupSize(64)
 kernel func reduceRowsK<T: Numeric, Op: ReduceOp<T>>(a: &[T.Storage], la: Layout, rows: uint, cols: uint, out: &mut [T.Storage]) {
     let r = gpu.index()
@@ -145,7 +143,6 @@ kernel func mergeK<T: Numeric, Op: ReduceOp<T>>(parts: &[Op.Acc], n: uint, out: 
 /// out[batch][i][j] = sum over k of a[batch][i][k] * b[batch][k][j], one
 /// thread per output element, accumulating in `T.Acc`. `la` and `lb` are
 /// the operands' layouts broadcast to `[batch, m, k]` and `[batch, k, n]`.
-/// Phase T0's naive form; phase T2 tiles it.
 @groupSize(256)
 kernel func matmulK<T: Numeric>(
     a: &[T.Storage], la: Layout,

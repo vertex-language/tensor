@@ -2,7 +2,7 @@ package tensor
 
 import { Debug, Display, Formatter, Result as FmtResult } from "fmt"
 
-/// The most axes a tensor has (`proposed_tensor.md` §4.3). Eight covers every
+/// The most axes a tensor has. Eight covers every
 /// model in use, and a fixed array keeps `Layout` plain, so it goes to a
 /// kernel by value.
 public const maxRank: uint = 8
@@ -107,8 +107,7 @@ implement Display for Shape {
     }
 }
 
-/// Where each element of a tensor is in its buffer (`proposed_tensor.md`
-/// §4.3): a shape, a stride per axis in elements (0 on a broadcast axis),
+/// Where each element of a tensor is in its buffer: a shape, a stride per axis in elements (0 on a broadcast axis),
 /// and an offset. Plain, so a kernel takes it by value.
 @derive(Copy, Clone)
 public struct Layout {

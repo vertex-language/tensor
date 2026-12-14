@@ -3,11 +3,10 @@ package tensor
 import "gpu"
 import { Debug, Display, Formatter, Result as FmtResult } from "fmt"
 
-/// A type a tensor can hold (`proposed_tensor.md` §4.1).
+/// A type a tensor can hold.
 ///
 /// `Storage` is how the value sits in device memory, so kernels read and
-/// write `T.Storage`. Every phase-T0 type stores as itself; `bool` (phase T1)
-/// will store as `uint8`.
+/// write `T.Storage`. Every element type today stores as itself.
 public trait Element: Copy + Send + Sync + Debug + Display {
     /// How the value is stored in device memory.
     type Storage: gpu.Plain
@@ -56,14 +55,14 @@ public trait Numeric: Element {
 
 /// A floating-point element: `exp`, `log`, `tanh`, `sigmoid`, `mean`, ...
 ///
-/// Math runs in `float32` (`toFloat32` is exact for every phase-T0 float)
+/// Math runs in `float32` (`toFloat32` is exact for every element float)
 /// and rounds once to the element type.
 public trait Float: Numeric + gpu.Float {
     func store32(x: float32) -> Self.Storage
     func load32(s: Self.Storage) -> float32
 }
 
-/// The runtime element type (`proposed_tensor.md` §4.1).
+/// The runtime element type.
 @derive(Copy, Clone, PartialEq, Eq, Debug)
 public enum DType {
     Bool

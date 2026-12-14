@@ -176,7 +176,7 @@ func sameDevice<T: Element>(a: &Tensor<T>, b: &Tensor<T>) {
 
 // ---- Reductions --------------------------------------------------------
 
-/// Which axes a reduction reduces (`proposed_tensor.md` §5.4): an `int`
+/// Which axes a reduction reduces: an `int`
 /// axis (negative counts from the end), `..` for every axis, or either in
 /// `tensor.keep(...)` to keep reduced axes as size 1.
 public trait IntoAxes {
@@ -303,8 +303,7 @@ implement<T: Numeric> Tensor<T> {
 
     /// The matrix product over the last two axes, broadcasting the rest:
     /// `[..., m, k]` by `[..., k, n]` is `[..., m, n]`. Accumulates in
-    /// `T.Acc`. Phase T0's kernel is naive; a `linalg` provider or phase T2's
-    /// tiled kernel makes it fast.
+    /// `T.Acc`, one thread per output element.
     public func matmul(&self, other: &Tensor<T>) -> Tensor<T> {
         sameDevice(self, other)
         let (sa, sb) = (self.layout.shape, other.layout.shape)
