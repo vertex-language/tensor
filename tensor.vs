@@ -17,6 +17,7 @@
 package tensor
 
 import "gpu"
+import { sizeOf } from "mem"
 import { OnceLock } from "sync"
 import { Result as CoreResult } from "result"
 import { Debug, Display, Formatter, Result as FmtResult } from "fmt"
@@ -73,17 +74,31 @@ func check(r: gpu.Result<()>) {
     }
 }
 
-/// Device memory for `n` elements. Contents unspecified until written.
-func alloc<T: Element>(dev: &gpu.Device, n: uint) -> gpu.Buffer<T.Storage> {
+/// Zeroed device memory for `n` elements.
+func tryAlloc<T: Element>(dev: &gpu.Device, n: uint) -> gpu.Result<gpu.Buffer<T.Storage>> {
     // An empty buffer still needs a valid handle.
-    let len = if n == 0 { 1 } else { n }
-    match dev.zeros<T.Storage>(len) {
+    dev.zeros<T.Storage>(if n == 0 { 1 } else { n })
+}
+
+/// `tryAlloc`, or a panic, for operators.
+func alloc<T: Element>(dev: &gpu.Device, n: uint) -> gpu.Buffer<T.Storage> {
+    match tryAlloc<T>(dev, n) {
         Ok(b) => b
         Err(e) => panic("tensor: can't allocate {} elements on {}: {:?}", n, dev.name(), e)
     }
 }
 
 // ---- Creation ----------------------------------------------------------
+
+/// The elements of `shape`, if a device could address that many of `T`.
+func sizeFor<T: Element>(shape: &Shape) -> Result<uint> {
+    if let Some(n) = shape.checkedNumel() {
+        if n.checkedMul(sizeOf<T.Storage>()).isSome() {
+            return Ok(n)
+        }
+    }
+    Err(Error.Shape(format("shape {} is too large to allocate", shape)))
+}
 
 /// Creates tensors on one device: `tensor.on(&dev).zeros<float32>([2, 3])`.
 public struct On<a> {
@@ -113,6 +128,29 @@ implement<a> On<a> {
             Ok(buffer) => Tensor { buffer, layout: Layout.contiguous(shape) }
             Err(e) => panic("tensor: can't upload {} elements to {}: {:?}", host.len(), self.dev.name(), e)
         }
+    }
+
+    /// `data`, in row-major order, as a tensor of `shape`; an `Err` if it
+    /// doesn't fit on the device or doesn't fill `shape`. For loading weights:
+    /// it copies straight from `data`, which can be a memory-mapped file.
+    ///
+    /// On the CPU fallback, running out of memory still ends the program.
+    public func tryUpload<T: Element>(self, data: &[T.Storage], shape: &[uint]) -> Result<Tensor<T>> {
+        let shape = Shape.new(shape)
+        let n = sizeFor<T>(&shape)?
+        if data.len() != n {
+            return Err(Error.Shape(format("{} values don't fill shape {} ({} elements)", data.len(), shape, n)))
+        }
+        let buffer = if n == 0 { tryAlloc<T>(self.dev, 0)? } else { self.dev.upload(data)? }
+        Ok(Tensor { buffer, layout: Layout.contiguous(shape) })
+    }
+
+    /// `zeros`, with an `Err` when it doesn't fit on the device. See
+    /// `tryUpload` about the CPU fallback.
+    public func tryZeros<T: Numeric>(self, shape: &[uint]) -> Result<Tensor<T>> {
+        let shape = Shape.new(shape)
+        let n = sizeFor<T>(&shape)?
+        Ok(Tensor { buffer: tryAlloc<T>(self.dev, n)?, layout: Layout.contiguous(shape) })
     }
 
     /// A tensor of `shape` with every element `v`.
@@ -174,6 +212,14 @@ public func fromSlice<T: Element>(data: &[T], shape: &[uint]) -> Tensor<T> {
     on(defaultDevice()).fromSlice(data, shape)
 }
 
+public func tryUpload<T: Element>(data: &[T.Storage], shape: &[uint]) -> Result<Tensor<T>> {
+    on(defaultDevice()).tryUpload<T>(data, shape)
+}
+
+public func tryZeros<T: Numeric>(shape: &[uint]) -> Result<Tensor<T>> {
+    on(defaultDevice()).tryZeros<T>(shape)
+}
+
 public func full<T: Element>(shape: &[uint], v: T) -> Tensor<T> {
     on(defaultDevice()).full(shape, v)
 }
@@ -201,6 +247,23 @@ public func eye<T: Numeric>(n: uint) -> Tensor<T> {
 // ---- The tensor itself -------------------------------------------------
 
 implement<T: Element> Tensor<T> {
+    /// Device memory holding `shape` in row-major order, as a tensor. No copy.
+    public func fromBuffer(buffer: gpu.Buffer<T.Storage>, shape: &[uint]) -> Result<Tensor<T>> {
+        let shape = Shape.new(shape)
+        let n = sizeFor<T>(&shape)?
+        if buffer.len() != n {
+            return Err(Error.Shape(format("a buffer of {} elements doesn't fill shape {} ({} elements)", buffer.len(), shape, n)))
+        }
+        let buffer = if n == 0 { tryAlloc<T>(buffer.device(), 0)? } else { buffer }
+        Ok(Tensor { buffer, layout: Layout.contiguous(shape) })
+    }
+
+    /// The device memory, for a kernel of your own. Read it through
+    /// `layout()`. An empty tensor's buffer still holds one element.
+    public func buffer(&self) -> &gpu.Buffer<T.Storage> {
+        &self.buffer
+    }
+
     public func shape(&self) -> &Shape {
         &self.layout.shape
     }
@@ -265,6 +328,36 @@ implement<T: Element> Tensor<T> {
         var buffer = alloc<T>(self.device(), n)
         if n > 0 {
             check(copyK<T>.on(self.device()).launchBlocking(n, (&self.buffer, l, &mut buffer, n)))
+        }
+        Tensor { buffer, layout: Layout.contiguous(shape) }
+    }
+
+    /// The rows `ids` names, along the first axis: `[rows, ...rest]` taken by
+    /// ids of shape `s` is `[...s, ...rest]`. How an embedding looks up tokens.
+    /// Panics if an id is past the last row.
+    public func take(&self, ids: &Tensor<uint32>) -> Tensor<T> {
+        sameDevice(self, ids)
+        let (sa, si) = (self.layout.shape, ids.layout.shape)
+        if sa.rank == 0 {
+            panic("tensor: take needs at least one axis, and got a scalar")
+        }
+        var dims: Vec<uint> = Vec.new()
+        for &d in si.dims() {
+            dims.push(d)
+        }
+        var width: uint = 1
+        for &d in &sa.dims()[1..] {
+            dims.push(d)
+            width *= d
+        }
+        let shape = Shape.new(&dims[..])
+        let n = shape.numel()
+        if n > 0 && sa.dims[0] == 0 {
+            panic("tensor: take from shape {}, which has no rows", sa)
+        }
+        var buffer = alloc<T>(self.device(), n)
+        if n > 0 {
+            check(takeK<T>.on(self.device()).launchBlocking(n, (&self.buffer, self.layout, &ids.buffer, ids.layout, &mut buffer, width, n)))
         }
         Tensor { buffer, layout: Layout.contiguous(shape) }
     }

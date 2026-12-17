@@ -6,6 +6,7 @@
 // check both, against goldens/goldens.vs and hand-computed values.
 package tensor_tests
 
+import "gpu"
 import "tensor"
 import { Tensor, Shape, DType } from "tensor"
 
@@ -222,6 +223,235 @@ func matmul() {
     let eye = tensor.eye<int32>(3)
     let m = tensor.arange<int32>(0.0, 9.0, 1.0).reshape(&[3, 3])
     assertEq(m.matmul(&eye).toVecBlocking().unwrap(), m.toVecBlocking().unwrap())
+}
+
+@test
+func linearMatchesMatmul() {
+    // [2, 2, 3] by a [4, 3] weight, against matmul by its transpose.
+    let x = tensor.arange<float32>(-3.0, 9.0, 1.0).reshape(&[2, 2, 3])
+    var w: Vec<float32> = Vec.new()
+    var wt: Vec<float32> = vec[0.0; 12]
+    for o in 0..4 {
+        for i in 0..3 {
+            let v = 0.25 * ((o * 3 + i) as float32) - 1.0
+            w.push(v)
+            wt[i * 4 + o] = v
+        }
+    }
+    let w = tensor.fromSlice(&w[..], &[4, 3])
+    let want = f64s(&x.matmul(&tensor.fromSlice(&wt[..], &[3, 4])))
+    let y = tensor.linear(&x, &w)
+    assertEq(dims(&y), vec[2, 2, 4])
+    assertEq(f64s(&y), want)
+    // The values are exact in both half types, whichever side they're on.
+    assertEq(f64s(&tensor.linear(&x, &w.cast<bfloat16>())), want)
+    assertEq(f64s(&tensor.linear(&x.cast<float16>(), &w)), want)
+    assertEq(dims(&tensor.linear(&tensor.ones<float32>(&[3]), &w)), vec[4])
+    assertEq(f64s(&tensor.linear(&tensor.zeros<float32>(&[2, 0]), &tensor.zeros<float32>(&[2, 0]))), vec[0.0; 4])
+}
+
+@test
+func rmsNormMatchesItsFormula() {
+    let x = tensor.arange<float32>(-7.0, 14.0, 1.0).reshape(&[3, 7])
+    let w = tensor.linspace<float32>(0.5, 2.0, 7)
+    let want = f64s(&(&(&x * &((&x * &x).mean(tensor.keep(-1)) + 0.01f32).rsqrt()) * &w))
+    let y = tensor.rmsNorm(&x, &w, 0.01)
+    assertEq(dims(&y), vec[3, 7])
+    assertClose(&f64s(&y), &want[..], 1e-6)
+    assertClose(&f64s(&tensor.rmsNorm(&x.cast<float16>(), &w, 0.01)), &want[..], 1e-3)
+    assertEq(tensor.rmsNorm(&tensor.zeros<float32>(&[0, 7]), &w, 0.01).numel(), 0)
+}
+
+// ---- Casting, take, writeAt ---------------------------------------------
+
+/// Casts `xs` on the device, and checks every bit against the same
+/// conversion on the host.
+func checkCast<T: tensor.Numeric, U: tensor.Numeric>(xs: &[T]) {
+    let got = tensor.fromSlice(xs, &[xs.len()]).cast<U>().toVecBlocking().unwrap()
+    for i in 0..xs.len() {
+        let want = U.fromStorage(T.castTo<U>(xs[i].toStorage()))
+        let (g, w) = (format("{:?}", got[i]), format("{:?}", want))
+        if g != w {
+            panic("{:?} as {}, from {}: got {}, want {}", xs[i], U.DTYPE, T.DTYPE, g, w)
+        }
+    }
+}
+
+func checkCastToAll<T: tensor.Numeric>(xs: &[T]) {
+    checkCast<T, float32>(xs)
+    checkCast<T, float16>(xs)
+    checkCast<T, bfloat16>(xs)
+    checkCast<T, int32>(xs)
+    checkCast<T, uint32>(xs)
+}
+
+@test
+func castsMatchTheHost() {
+    checkCastToAll<float32>(&[0.0, -0.0, 1.5, -2.5, 0.1, 2049.0, 65504.0, 100.75])
+    checkCastToAll<float16>(&[0.0f16, 1.5, -2.5, 0.1, 2048.0, 65504.0])
+    checkCastToAll<bfloat16>(&[0.0 as bfloat16, 1.5 as bfloat16, -2.5 as bfloat16, 0.1 as bfloat16, 256.0 as bfloat16])
+    checkCastToAll<int32>(&[0, 1, -1, 2049, 16777217, int32.MAX, int32.MIN])
+    checkCastToAll<uint32>(&[0u32, 1, 2049, 16777217, uint32.MAX])
+}
+
+@test
+func castsAtTheEdges() {
+    // Out of range saturates, and NaN becomes 0, as `as` does.
+    checkCastToAll<float32>(&[1.0e10, -1.0e10, float32.INFINITY, float32.NEG_INFINITY, float32.NAN, float32.MAX])
+    checkCastToAll<float16>(&[float16.INFINITY, float16.NEG_INFINITY, float16.NAN])
+    let x = tensor.fromSlice(&[1.9f32, -1.9, 3.0e9, float32.NAN], &[2, 2])
+    let i = x.cast<int32>()
+    assertEq(dims(&i), vec[2, 2])
+    assertEq(i.toVecBlocking().unwrap(), vec[1, -1, int32.MAX, 0])
+    assertEq(tensor.zeros<float32>(&[0, 3]).cast<float16>().numel(), 0)
+}
+
+@test
+func takeRows() {
+    let x = tensor.arange<float32>(0.0, 12.0, 1.0).reshape(&[4, 3])
+    let ids = tensor.fromSlice(&[2u32, 0, 3, 2], &[2, 2])
+    let y = x.take(&ids)
+    assertEq(dims(&y), vec[2, 2, 3])
+    assertEq(f64s(&y), vec[6.0, 7.0, 8.0, 0.0, 1.0, 2.0, 9.0, 10.0, 11.0, 6.0, 7.0, 8.0])
+    // Scalar ids drop the axis, and rank-1 input gives one element per id.
+    let one = x.take(&tensor.fromSlice(&[1u32], &[]))
+    assertEq(dims(&one), vec[3])
+    assertEq(f64s(&one), vec[3.0, 4.0, 5.0])
+    let flat = tensor.fromSlice(&[10i32, 20, 30], &[3]).take(&tensor.fromSlice(&[2u32, 2, 0], &[3]))
+    assertEq(flat.toVecBlocking().unwrap(), vec[30, 30, 10])
+    assertEq(dims(&x.take(&tensor.zeros<uint32>(&[0]))), vec[0, 3])
+}
+
+@test
+func writeAtEachAxis() {
+    // Every axis and start of a [2, 3, 4], against the same write on the host.
+    let shape: [uint; 3] = [2, 3, 4]
+    for ax in 0..3 {
+        for len in 0..=shape[ax] {
+            for start in 0..=shape[ax] - len {
+                var srcShape = shape
+                srcShape[ax] = len
+                let n = srcShape[0] * srcShape[1] * srcShape[2]
+                var x = tensor.arange<float32>(0.0, 24.0, 1.0).reshape(&shape)
+                let src = tensor.arange<float32>(100.0, (100 + n) as float64, 1.0).reshape(&srcShape)
+                x.writeAt(ax as int - 3, start, &src)
+                var want: Vec<float64> = Vec.new()
+                for i in 0..24 {
+                    var at: [uint; 3] = [i / 12, (i / 4) % 3, i % 4]
+                    if at[ax] >= start && at[ax] < start + len {
+                        at[ax] -= start
+                        want.push((100 + (at[0] * srcShape[1] + at[1]) * srcShape[2] + at[2]) as float64)
+                    } else {
+                        want.push(i as float64)
+                    }
+                }
+                assertEq(f64s(&x), want)
+            }
+        }
+    }
+}
+
+@test
+func writeAtAppendsLikeACache() {
+    // [batch 1, capacity 5, heads 2, dim 2], filled a step at a time: the
+    // gapless case, since only a size-1 axis is in front.
+    var cache = tensor.zeros<float16>(&[1, 5, 2, 2])
+    let steps: [uint; 3] = [2, 1, 1]
+    var len: uint = 0
+    for step in steps {
+        let src = tensor.full(&[1, step, 2, 2], (len + 1) as float16)
+        cache.writeAt(1, len, &src)
+        len += step
+    }
+    // A float32 source converts as it's written.
+    cache.writeAt(1, len, &tensor.full(&[1, 1, 2, 2], 7.25f32))
+    assertEq(f64s(&cache), vec[
+        1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0,
+        3.0, 3.0, 3.0, 3.0, 4.0, 4.0, 4.0, 4.0,
+        7.25, 7.25, 7.25, 7.25,
+    ])
+}
+
+// ---- Buffers and fallible allocation ------------------------------------
+
+@test
+func buffersAndUploads() {
+    let dev = tensor.defaultDevice()
+    let buf = dev.upload(&[1.0f32, 2.0, 3.0, 4.0]).unwrap()
+    let x = Tensor<float32>.fromBuffer(buf, &[2, 2]).unwrap()
+    assertEq(f64s(&(&x + &x)), vec[2.0, 4.0, 6.0, 8.0])
+    assertEq(x.buffer().len(), 4)
+    assertEq(x.buffer().downloadBlocking().unwrap(), vec[1.0f32, 2.0, 3.0, 4.0])
+    let wrong = dev.upload(&[1.0f32, 2.0, 3.0]).unwrap()
+    assert(Tensor<float32>.fromBuffer(wrong, &[2, 2]).isErr())
+    let none: &[float32] = &[]
+    let empty = Tensor<float32>.fromBuffer(dev.upload(none).unwrap(), &[0, 2]).unwrap()
+    assertEq(f64s(&empty.sum(..)), vec[0.0])
+
+    let u = tensor.tryUpload<int32>(&[1, 2, 3, 4, 5, 6], &[2, 3]).unwrap()
+    assertEq(dims(&u), vec[2, 3])
+    assertEq(u.toVecBlocking().unwrap(), vec[1, 2, 3, 4, 5, 6])
+    assert(tensor.tryUpload<int32>(&[1, 2, 3], &[2, 3]).isErr())
+    assertEq(tensor.tryUpload<float32>(none, &[0]).unwrap().numel(), 0)
+    assertEq(tensor.tryZeros<float16>(&[2, 2]).unwrap().toVecBlocking().unwrap(), vec[0.0f16; 4])
+}
+
+/// `Device` or `Shape`, for an allocation expected to fail.
+func errorKind(r: tensor.Result<Tensor<float32>>) -> &static string {
+    match r {
+        Ok(_) => "none"
+        Err(tensor.Error.Device(_)) => "Device"
+        Err(tensor.Error.Shape(_)) => "Shape"
+    }
+}
+
+@test
+func tooLargeIsAnError() {
+    // More elements, then more bytes, than a uint counts.
+    assertEq(errorKind(tensor.tryZeros<float32>(&[uint.MAX, 2])), "Shape")
+    assertEq(errorKind(tensor.tryZeros<float32>(&[uint.MAX / 2])), "Shape")
+    // Addressable, but more than any device has. The CPU fallback allocates
+    // from the heap, which aborts instead of failing.
+    if tensor.defaultDevice().backend() != gpu.Backend.Cpu {
+        assertEq(errorKind(tensor.tryZeros<float32>(&[1 << 46])), "Device")
+    }
+}
+
+// ---- Ops defined outside `tensor` ---------------------------------------
+
+public struct SiluOp {}
+
+implement<T: tensor.Float> tensor.UnaryOp<T> for SiluOp {
+    func apply(a: T.Storage) -> T.Storage {
+        let x = T.load32(a)
+        T.store32(x / (1.0 + (-x).exp()))
+    }
+}
+
+/// `silu(a) * b`, the gate in a SwiGLU layer, in one kernel.
+public struct SwiGluOp {}
+
+implement<T: tensor.Float> tensor.BinaryOp<T> for SwiGluOp {
+    func apply(a: T.Storage, b: T.Storage) -> T.Storage {
+        let x = T.load32(a)
+        T.store32(x / (1.0 + (-x).exp()) * T.load32(b))
+    }
+}
+
+@test
+func opsFromAnotherPackage() {
+    let xs = [-2.0f32, 0.0, 1.0, 3.0]
+    var want: Vec<float64> = Vec.new()
+    var gated: Vec<float64> = Vec.new()
+    for &v in &xs {
+        let d = v as float64
+        want.push(d / (1.0 + (-d).exp()))
+        gated.push(2.0 * d / (1.0 + (-d).exp()))
+    }
+    let x = tensor.fromSlice(&xs, &[4])
+    assertClose(&f64s(&tensor.unary<float32, SiluOp>(&x)), &want, 1e-6)
+    let two = tensor.full(&[1], 2.0f32)
+    assertClose(&f64s(&tensor.binary<float32, SwiGluOp>(&x, &two)), &gated, 1e-6)
 }
 
 // ---- Reading and printing ----------------------------------------------

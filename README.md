@@ -71,12 +71,43 @@ func onDevice(dev: &gpu.Device) -> tensor.Result<()> {
 | --- | --- |
 | Element types | `float32`, `float16`, `bfloat16`, `int32`, `uint32` (`Element`, `Numeric`, `Float`; runtime `DType`) |
 | Creation | `zeros`, `ones`, `full`, `arange`, `linspace`, `eye`, `fromSlice`, `tensor.on(&dev)` |
+| Loading | `tryUpload`, `tryZeros` (an `Err` when memory runs out), `Tensor.fromBuffer`, `buffer()` |
 | Reading | `toVecBlocking`, `itemBlocking`; `{}` prints values, `{:?}` prints dtype, shape, and device |
 | Arithmetic | `+`, `-`, `*`, `/` with broadcasting and scalars, unary `-`, `maximum`, `minimum`, `clamp`, `abs` |
 | Math | `exp`, `log`, `sqrt`, `rsqrt`, `tanh`, `sigmoid`, `sin`, `cos`, `pow`, `powScalar` |
 | Reductions | `sum`, `max`, `min`, `mean` over `..` or an axis (with `tensor.keep(...)` to keep size 1) |
-| Linear algebra | `matmul` over the last two axes with batched broadcasting |
+| Linear algebra | `matmul` over the last two axes with batched broadcasting; `tensor.linear(&x, &w)`, which is `x @ wᵀ` |
+| Transformers | `sdpa` (attention), `rope` (rotary positions), `rmsNorm`, each one kernel |
 | Layout | `reshape`, `broadcastTo`, `contiguous`, `clone`, `to(&dev)` |
+| Conversion | `cast<U>()` between any two element types |
+| Indexing | `take(&ids)` for rows, `writeAt(axis, start, &src)` in place |
+| Your own ops | `tensor.unary<T, Op>`, `tensor.binary<T, Op>` |
+
+### Defining Your Own Ops
+
+An op is a type with an `apply`. It compiles into one GPU kernel, however much it does:
+
+```vertex
+import "tensor"
+import { Tensor, UnaryOp } from "tensor"
+
+public struct SiluOp {}
+
+implement<T: tensor.Float> UnaryOp<T> for SiluOp {
+    func apply(a: T.Storage) -> T.Storage {
+        let x = T.load32(a)
+        T.store32(x / (1.0 + (-x).exp()))
+    }
+}
+
+func silu(x: &Tensor<float32>) -> Tensor<float32> {
+    tensor.unary<float32, SiluOp>(x)
+}
+```
+
+### Running Out of Memory
+
+Operators panic on a device error. `tryUpload` and `tryZeros` return an `Err` instead, for allocations that may not fit, such as model weights. On the CPU fallback, running out of memory still ends the program.
 
 ## Examples
 

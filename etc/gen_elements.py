@@ -21,6 +21,7 @@ for ty, dt, acc in FLOATS:
     def to_acc(v):
         return v if acc == ty else f"({v} as {acc})"
     from_acc = "a" if acc == ty else f"a as {ty}"
+    from32 = "x" if ty == "float32" else f"x as {ty}"
     w(f"""
 implement Element for {ty} {{
     type Storage = {ty}
@@ -49,6 +50,10 @@ implement Numeric for {ty} {{
     func accZero() -> {acc} {{ 0.0 }}
     func accAdd(a: {acc}, b: {acc}) -> {acc} {{ a + b }}
     func accMulAdd(acc: {acc}, a: {ty}, b: {ty}) -> {acc} {{ acc + {to_acc('a')} * {to_acc('b')} }}
+    func castTo<U: Numeric>(a: {ty}) -> U.Storage {{ U.ofFloat32({to_acc('a')}) }}
+    func ofFloat32(x: float32) -> {ty} {{ {from32} }}
+    func ofInt32(x: int32) -> {ty} {{ x as {ty} }}
+    func ofUint32(x: uint32) -> {ty} {{ x as {ty} }}
     func fromFloat64(x: float64) -> {ty} {{ x as {ty} }}
     func toFloat64(self) -> float64 {{ self as float64 }}
 }}
@@ -90,6 +95,10 @@ implement Numeric for {ty} {{
     func accZero() -> {ty} {{ 0 }}
     func accAdd(a: {ty}, b: {ty}) -> {ty} {{ a.wrappingAdd(b) }}
     func accMulAdd(acc: {ty}, a: {ty}, b: {ty}) -> {ty} {{ acc.wrappingAdd(a.wrappingMul(b)) }}
+    func castTo<U: Numeric>(a: {ty}) -> U.Storage {{ U.of{dt}(a) }}
+    func ofFloat32(x: float32) -> {ty} {{ x as {ty} }}
+    func ofInt32(x: int32) -> {ty} {{ {'x' if ty == 'int32' else f'x as {ty}'} }}
+    func ofUint32(x: uint32) -> {ty} {{ {'x' if ty == 'uint32' else f'x as {ty}'} }}
     func fromFloat64(x: float64) -> {ty} {{ x as {ty} }}
     func toFloat64(self) -> float64 {{ self as float64 }}
 }}

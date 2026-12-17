@@ -39,6 +39,40 @@ kernel func copyK<T: Element>(a: &[T.Storage], la: Layout, out: &mut [T.Storage]
     }
 }
 
+/// out[lout.offsetOf(i)] = a[la.offsetOf(i)], converted to `U`: writes part
+/// of a tensor.
+@groupSize(256)
+kernel func writeK<T: Numeric, U: Numeric>(a: &[T.Storage], la: Layout, out: &mut [U.Storage], lout: Layout, n: uint) {
+    let i = gpu.index()
+    if i < n {
+        out[lout.offsetOf(i)] = T.castTo<U>(a[la.offsetOf(i)])
+    }
+}
+
+/// out[i] = a[i], converted to `U`.
+@groupSize(256)
+kernel func castK<T: Numeric, U: Numeric>(a: &[T.Storage], la: Layout, out: &mut [U.Storage], n: uint) {
+    let i = gpu.index()
+    if i < n {
+        out[i] = T.castTo<U>(a[la.offsetOf(i)])
+    }
+}
+
+/// out[i][j] = a[ids[i]][j], for rows of `width` elements. An id past the
+/// last row fails the launch, by the kernel's own bounds check.
+@groupSize(256)
+kernel func takeK<T: Element>(
+    a: &[T.Storage], la: Layout,
+    ids: &[uint32], lids: Layout,
+    out: &mut [T.Storage], width: uint, n: uint,
+) {
+    let i = gpu.index()
+    if i < n {
+        let row = ids[lids.offsetOf(i / width)] as uint
+        out[i] = a[la.offsetOf(row * width + i % width)]
+    }
+}
+
 /// out[i] = v.
 @groupSize(256)
 kernel func fillK<T: Element>(v: T.Storage, out: &mut [T.Storage], n: uint) {
@@ -165,6 +199,52 @@ kernel func matmulK<T: Numeric>(
             kk += 1
         }
         out[idx] = T.fromAcc(acc)
+    }
+}
+
+/// The sum of `a[i] * b[j]` over `n` elements from `at` and `bt`, four lanes
+/// at a time, which GPUs run several times faster than one.
+@inline
+func dot<T: Float, U: Float>(a: &[T.Storage], at: uint, b: &[U.Storage], bt: uint, n: uint) -> float32 {
+    var (s0, s1, s2, s3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    var i: uint = 0
+    while i + 4 <= n {
+        s0 += T.load32(a[at + i]) * U.load32(b[bt + i])
+        s1 += T.load32(a[at + i + 1]) * U.load32(b[bt + i + 1])
+        s2 += T.load32(a[at + i + 2]) * U.load32(b[bt + i + 2])
+        s3 += T.load32(a[at + i + 3]) * U.load32(b[bt + i + 3])
+        i += 4
+    }
+    while i < n {
+        s0 += T.load32(a[at + i]) * U.load32(b[bt + i])
+        i += 1
+    }
+    s0 + s1 + s2 + s3
+}
+
+/// out[r][o] = sum over k of x[r][k] * w[o][k], one thread per output
+/// element, accumulating in `float32`. `x` and `w` can be different types.
+@groupSize(256)
+kernel func linearK<T: Float, W: Float>(x: &[T.Storage], w: &[W.Storage], out: &mut [T.Storage], inputs: uint, outputs: uint, n: uint) {
+    let i = gpu.index()
+    if i < n {
+        out[i] = T.store32(dot<T, W>(x, (i / outputs) * inputs, w, (i % outputs) * inputs, inputs))
+    }
+}
+
+/// out[r] = x[r] / sqrt(mean(x[r]²) + eps) * w, one thread per row, in
+/// `float32`.
+@groupSize(64)
+kernel func rmsNormK<T: Float, W: Float>(x: &[T.Storage], w: &[W.Storage], out: &mut [T.Storage], eps: float32, rows: uint, dim: uint) {
+    let r = gpu.index()
+    if r < rows {
+        let at = r * dim
+        let scale = 1.0 / (dot<T, T>(x, at, x, at, dim) / (dim as float32) + eps).sqrt()
+        var i: uint = 0
+        while i < dim {
+            out[at + i] = T.store32(T.load32(x[at + i]) * scale * W.load32(w[i]))
+            i += 1
+        }
     }
 }
 

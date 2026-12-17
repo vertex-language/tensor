@@ -30,6 +30,10 @@ implement Numeric for float16 {
     func accZero() -> float32 { 0.0 }
     func accAdd(a: float32, b: float32) -> float32 { a + b }
     func accMulAdd(acc: float32, a: float16, b: float16) -> float32 { acc + (a as float32) * (b as float32) }
+    func castTo<U: Numeric>(a: float16) -> U.Storage { U.ofFloat32((a as float32)) }
+    func ofFloat32(x: float32) -> float16 { x as float16 }
+    func ofInt32(x: int32) -> float16 { x as float16 }
+    func ofUint32(x: uint32) -> float16 { x as float16 }
     func fromFloat64(x: float64) -> float16 { x as float16 }
     func toFloat64(self) -> float64 { self as float64 }
 }
@@ -66,6 +70,10 @@ implement Numeric for bfloat16 {
     func accZero() -> float32 { 0.0 }
     func accAdd(a: float32, b: float32) -> float32 { a + b }
     func accMulAdd(acc: float32, a: bfloat16, b: bfloat16) -> float32 { acc + (a as float32) * (b as float32) }
+    func castTo<U: Numeric>(a: bfloat16) -> U.Storage { U.ofFloat32((a as float32)) }
+    func ofFloat32(x: float32) -> bfloat16 { x as bfloat16 }
+    func ofInt32(x: int32) -> bfloat16 { x as bfloat16 }
+    func ofUint32(x: uint32) -> bfloat16 { x as bfloat16 }
     func fromFloat64(x: float64) -> bfloat16 { x as bfloat16 }
     func toFloat64(self) -> float64 { self as float64 }
 }
@@ -102,6 +110,10 @@ implement Numeric for float32 {
     func accZero() -> float32 { 0.0 }
     func accAdd(a: float32, b: float32) -> float32 { a + b }
     func accMulAdd(acc: float32, a: float32, b: float32) -> float32 { acc + a * b }
+    func castTo<U: Numeric>(a: float32) -> U.Storage { U.ofFloat32(a) }
+    func ofFloat32(x: float32) -> float32 { x }
+    func ofInt32(x: int32) -> float32 { x as float32 }
+    func ofUint32(x: uint32) -> float32 { x as float32 }
     func fromFloat64(x: float64) -> float32 { x as float32 }
     func toFloat64(self) -> float64 { self as float64 }
 }
@@ -139,6 +151,10 @@ implement Numeric for int32 {
     func accZero() -> int32 { 0 }
     func accAdd(a: int32, b: int32) -> int32 { a.wrappingAdd(b) }
     func accMulAdd(acc: int32, a: int32, b: int32) -> int32 { acc.wrappingAdd(a.wrappingMul(b)) }
+    func castTo<U: Numeric>(a: int32) -> U.Storage { U.ofInt32(a) }
+    func ofFloat32(x: float32) -> int32 { x as int32 }
+    func ofInt32(x: int32) -> int32 { x }
+    func ofUint32(x: uint32) -> int32 { x as int32 }
     func fromFloat64(x: float64) -> int32 { x as int32 }
     func toFloat64(self) -> float64 { self as float64 }
 }
@@ -171,6 +187,10 @@ implement Numeric for uint32 {
     func accZero() -> uint32 { 0 }
     func accAdd(a: uint32, b: uint32) -> uint32 { a.wrappingAdd(b) }
     func accMulAdd(acc: uint32, a: uint32, b: uint32) -> uint32 { acc.wrappingAdd(a.wrappingMul(b)) }
+    func castTo<U: Numeric>(a: uint32) -> U.Storage { U.ofUint32(a) }
+    func ofFloat32(x: float32) -> uint32 { x as uint32 }
+    func ofInt32(x: int32) -> uint32 { x as uint32 }
+    func ofUint32(x: uint32) -> uint32 { x }
     func fromFloat64(x: float64) -> uint32 { x as uint32 }
     func toFloat64(self) -> float64 { self as float64 }
 }

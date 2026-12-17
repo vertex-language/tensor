@@ -46,6 +46,13 @@ public trait Numeric: Element {
     func accAdd(a: Self.Acc, b: Self.Acc) -> Self.Acc
     func accMulAdd(acc: Self.Acc, a: Self.Storage, b: Self.Storage) -> Self.Acc
 
+    /// `a` converted to `U`, as `as` converts it. One exact widening and one
+    /// rounding, so every pair of types works without an impl per pair.
+    func castTo<U: Numeric>(a: Self.Storage) -> U.Storage
+    func ofFloat32(x: float32) -> Self.Storage
+    func ofInt32(x: int32) -> Self.Storage
+    func ofUint32(x: uint32) -> Self.Storage
+
     /// For creation on the host (`arange`, `linspace`, `full`): `x`,
     /// rounded (floats) or truncated toward zero (integers).
     func fromFloat64(x: float64) -> Self

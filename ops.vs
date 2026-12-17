@@ -124,7 +124,8 @@ implement<T: Float> ReduceOp<T> for MeanOp {
 // ---- Launching ---------------------------------------------------------
 
 /// `Op(a, b)`, broadcasting; panics, naming both shapes, if they don't.
-func binary<T: Element, Op: BinaryOp<T>>(a: &Tensor<T>, b: &Tensor<T>) -> Tensor<T> {
+/// Public for the same reason as `unary`.
+public func binary<T: Element, Op: BinaryOp<T>>(a: &Tensor<T>, b: &Tensor<T>) -> Tensor<T> {
     sameDevice(a, b)
     let shape = match a.layout.shape.broadcast(&b.layout.shape) {
         Some(s) => s
@@ -158,7 +159,20 @@ func scalarLeft<T: Element, Op: BinaryOp<T>>(s: T, a: &Tensor<T>) -> Tensor<T> {
     Tensor { buffer, layout: Layout.contiguous(a.layout.shape) }
 }
 
-func unary<T: Element, Op: UnaryOp<T>>(a: &Tensor<T>) -> Tensor<T> {
+/// `Op` on each element of `a`, in one kernel. Public so that other packages
+/// can define their own ops:
+///
+/// ```vertex
+/// public struct SiluOp {}
+/// implement<T: tensor.Float> tensor.UnaryOp<T> for SiluOp {
+///     func apply(a: T.Storage) -> T.Storage {
+///         let x = T.load32(a)
+///         T.store32(x / (1.0 + (-x).exp()))
+///     }
+/// }
+/// let y = tensor.unary<float32, SiluOp>(&x)
+/// ```
+public func unary<T: Element, Op: UnaryOp<T>>(a: &Tensor<T>) -> Tensor<T> {
     let n = a.numel()
     var buffer = alloc<T>(a.device(), n)
     if n > 0 {
@@ -167,7 +181,54 @@ func unary<T: Element, Op: UnaryOp<T>>(a: &Tensor<T>) -> Tensor<T> {
     Tensor { buffer, layout: Layout.contiguous(a.layout.shape) }
 }
 
-func sameDevice<T: Element>(a: &Tensor<T>, b: &Tensor<T>) {
+/// `x @ wᵀ`: a linear layer's product. `x` is `[..., inputs]` and `w` is
+/// `[outputs, inputs]`, as PyTorch and Hugging Face store weights, and the
+/// result is `[..., outputs]`. `w` can be another type than `x`, so a
+/// `bfloat16` weight needs no converted copy. Accumulates in `float32`.
+public func linear<T: Float, W: Float>(x: &Tensor<T>, w: &Tensor<W>) -> Tensor<T> {
+    sameDevice(x, w)
+    let (sx, sw) = (x.layout.shape, w.layout.shape)
+    if sx.rank == 0 || sw.rank != 2 || sx.dims[sx.rank - 1] != sw.dims[1] {
+        panic("tensor: linear needs [..., inputs] and [outputs, inputs], and got {} and {}", sx, sw)
+    }
+    let (outputs, inputs) = (sw.dims[0], sw.dims[1])
+    var shape = sx
+    shape.dims[sx.rank - 1] = outputs
+    let n = shape.numel()
+    var buffer = alloc<T>(x.device(), n)
+    if n > 0 {
+        check(linearK<T, W>.on(x.device()).launchBlocking(n, (flat(x), flat(w), &mut buffer, inputs, outputs, n)))
+    }
+    Tensor { buffer, layout: Layout.contiguous(shape) }
+}
+
+/// Root-mean-square normalization over the last axis, in one kernel:
+/// `x / sqrt(mean(x²) + eps) * w`, with `w` of shape `[dim]`. Computes in
+/// `float32`, so squaring a large `float16` doesn't overflow.
+public func rmsNorm<T: Float, W: Float>(x: &Tensor<T>, w: &Tensor<W>, eps: float32) -> Tensor<T> {
+    sameDevice(x, w)
+    let (sx, sw) = (x.layout.shape, w.layout.shape)
+    if sx.rank == 0 || sw.rank != 1 || sx.dims[sx.rank - 1] != sw.dims[0] {
+        panic("tensor: rmsNorm needs [..., dim] and [dim], and got {} and {}", sx, sw)
+    }
+    let (n, dim) = (sx.numel(), sw.dims[0])
+    var buffer = alloc<T>(x.device(), n)
+    if n > 0 {
+        check(rmsNormK<T, W>.on(x.device()).launchBlocking(n / dim, (flat(x), flat(w), &mut buffer, eps, n / dim, dim)))
+    }
+    Tensor { buffer, layout: Layout.contiguous(sx) }
+}
+
+/// `a`'s memory, for the kernels that index it directly instead of through a
+/// `Layout`, which costs them several times the time.
+func flat<a, T: Element>(a: &a Tensor<T>) -> &a gpu.Buffer<T.Storage> {
+    if !a.layout.contiguous || a.layout.offset != 0 {
+        panic("tensor: this op needs a contiguous tensor; call `contiguous` first")
+    }
+    &a.buffer
+}
+
+func sameDevice<T: Element, U: Element>(a: &Tensor<T>, b: &Tensor<U>) {
     let (da, db) = (a.device(), b.device())
     if da.backend() != db.backend() || da.name() != db.name() {
         panic("tensor: operands are on different devices, {} ({}) and {} ({}); copy one with `to`", da.name(), da.backend(), db.name(), db.backend())
@@ -265,6 +326,37 @@ func reduce<T: Numeric, Op: ReduceOp<T>, A: IntoAxes>(a: &Tensor<T>, axes: A) ->
 // ---- Methods -----------------------------------------------------------
 
 implement<T: Numeric> Tensor<T> {
+    /// Each element converted to `U`, as `as` converts it: floats round to the
+    /// nearest, and floats to integers truncate toward zero.
+    public func cast<U: Numeric>(&self) -> Tensor<U> {
+        let n = self.numel()
+        var buffer = alloc<U>(self.device(), n)
+        if n > 0 {
+            check(castK<T, U>.on(self.device()).launchBlocking(n, (&self.buffer, self.layout, &mut buffer, n)))
+        }
+        Tensor { buffer, layout: Layout.contiguous(self.layout.shape) }
+    }
+
+    /// Copies `src` over entries `start ..< start + src.shape().dim(axis)` of
+    /// `axis`, in place. The other axes must match. Converts if `src`
+    /// is another type. How a cache appends.
+    public func writeAt<U: Numeric>(&mut self, axis: int, start: uint, src: &Tensor<U>) {
+        sameDevice(self, src)
+        let (sd, ss) = (self.layout.shape, src.layout.shape)
+        let ax = sd.axis(axis)
+        for i in 0..maxRank {
+            if sd.rank != ss.rank || (i != ax && sd.dims[i] != ss.dims[i]) {
+                panic("tensor: can't write shape {} into {} along axis {}", ss, sd, axis)
+            }
+        }
+        let l = self.layout.narrow(ax, start, ss.dims[ax])
+        let n = ss.numel()
+        if n > 0 {
+            let dev = src.device()
+            check(writeK<U, T>.on(dev).launchBlocking(n, (&src.buffer, src.layout, &mut self.buffer, l, n)))
+        }
+    }
+
     /// The sum over `axes` (`..`, an axis, or `tensor.keep(...)`). `float16`
     /// and `bfloat16` accumulate in `float32`; integers wrap.
     public func sum<A: IntoAxes>(&self, axes: A) -> Tensor<T> {

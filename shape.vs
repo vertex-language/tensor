@@ -56,6 +56,16 @@ implement Shape {
         n
     }
 
+    /// `numel`, or `None` if it doesn't fit in a `uint`: for sizes read from
+    /// a file.
+    func checkedNumel(&self) -> Option<uint> {
+        var n: uint = 1
+        for i in 0..self.rank {
+            n = n.checkedMul(self.dims[i])?
+        }
+        Some(n)
+    }
+
     /// `axis` as an index; negative counts from the end. Panics when out of
     /// range.
     public func axis(&self, axis: int) -> uint {
@@ -168,6 +178,27 @@ implement Layout {
         }
         let same = shape == &self.shape
         Layout { shape: *shape, strides, offset: self.offset, contiguous: same && self.contiguous }
+    }
+
+    /// Entries `start ..< start + len` along `axis`. Panics when they don't
+    /// fit.
+    public func narrow(&self, axis: uint, start: uint, len: uint) -> Layout {
+        let d = self.shape.dims[axis]
+        if start > d || len > d - start {
+            panic("tensor: {} entries from {} don't fit axis {} of shape {}", len, start, axis, self.shape)
+        }
+        var out = *self
+        out.shape.dims[axis] = len
+        out.offset = (self.offset as int + (start as int) * self.strides[axis]) as uint
+        // Still gapless only when nothing in front of `axis` repeats.
+        if len != d {
+            for i in 0..axis {
+                if self.shape.dims[i] != 1 {
+                    out.contiguous = false
+                }
+            }
+        }
+        out
     }
 
     /// The same elements with `axis` moved to the end: how a reduction
