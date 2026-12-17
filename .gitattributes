@@ -1,6 +1,5 @@
 # GitHub detects .vs as GLSL and vs.mod as AMPL. Leave them out of the
-# language stats until GitHub knows Vertex.
+# language stats until GitHub knows Vertex, and highlight vs.mod / vs.sum as Pkl.
 *.vs linguist-detectable=false
-vs.mod linguist-detectable=false
-# The generators in etc/ would otherwise make this a Python repository.
-etc/*.py linguist-detectable=false
+vs.mod linguist-detectable=false linguist-language=Pkl
+vs.sum linguist-detectable=false linguist-language=Pkl
