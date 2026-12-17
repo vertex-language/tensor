@@ -1,6 +1,7 @@
 package tensor
 
 import "gpu"
+import { AtomicBool, Ordering } from "sync/atomic"
 import { Arc } from "sync"
 import { Add, Sub, Mul, Div, Neg, RangeFull } from "ops"
 
@@ -200,6 +201,38 @@ public func unary<T: Element, Op: UnaryOp<T>>(a: &Tensor<T>) -> Tensor<T> {
     Tensor { buffer, layout: Layout.contiguous(a.layout.shape) }
 }
 
+/// Rows up to which CUDA norms use 256 threads per row. One row (decode) is
+/// a single block, which 64 threads leave mostly idle; with many rows there
+/// are blocks enough, and the 64-thread kernel measured faster at 1024 rows.
+const wideNormRows: uint = 64
+
+/// How `linear` multiplies `float32` activations by `bfloat16` weights on
+/// CUDA tensor cores.
+public enum MatmulPrecision {
+    /// Each activation as three `bfloat16` terms, so results match float32's
+    /// to about 1e-7. The default.
+    Exact
+    /// Each activation rounded to one `bfloat16`, as llama.cpp does: three
+    /// times fewer tensor-core steps, and about three significant digits.
+    Fast
+}
+
+static FAST_MATMUL: AtomicBool = AtomicBool.new(false)
+
+/// Sets how every later `linear` on CUDA treats `float32` activations, for
+/// the whole program.
+public func setMatmulPrecision(p: MatmulPrecision) {
+    let fast = match p {
+        MatmulPrecision.Exact => false
+        MatmulPrecision.Fast => true
+    }
+    FAST_MATMUL.store(fast, Ordering.Relaxed)
+}
+
+/// Tensor-core GEMM groups to aim for with split-K: about two per SM of the
+/// largest GPUs we tune for.
+const gemmGroups: uint = 192
+
 /// Rows of `x` from which tiles are faster than pairs, on Metal.
 const tileRows: uint = 4
 
@@ -225,15 +258,54 @@ public func linear<T: Float, W: Float>(x: &Tensor<T>, w: &Tensor<W>) -> Tensor<T
         if dev.backend() == gpu.Backend.Cpu {
             mem.send(linearK<T, W>.on(dev).launch(n, (px, pw, po, inputs, outputs, n)))
         } else if dev.backend() == gpu.Backend.Cuda {
-            if rows >= 8 && T.DTYPE == DType.Bfloat16 && W.DTYPE == DType.Bfloat16 {
-                let grid = gpu.Grid.groups((outputs.divCeil(64), rows.divCeil(64)), 128)
-                mem.send(linearTilesBf16CudaK<T, W>.on(dev).launch(grid, (px, pw, po, rows, inputs, outputs)))
+            let fast = T.DTYPE == DType.Bfloat16 || (T.DTYPE == DType.Float32 && FAST_MATMUL.load(Ordering.Relaxed))
+            if rows >= 8 && W.DTYPE == DType.Bfloat16 && fast && inputs % 32 == 0 {
+                let terms: uint = 1
+                // Few row tiles leave most SMs idle: split the inputs, and sum the parts after.
+                let tiles = outputs.divCeil(64) * rows.divCeil(64)
+                var splits: uint = 1
+                while T.DTYPE == DType.Float32 && tiles * splits < gemmGroups && inputs / (splits * 2) >= 256 && (inputs / (splits * 2)) % 32 == 0 {
+                    splits *= 2
+                }
+                let kChunk = (inputs / splits).max(1)
+                let grid = gpu.Grid.groups((outputs.divCeil(64), rows.divCeil(64) * splits), 128)
+                if splits == 1 {
+                    mem.send(linearTilesBf16CudaK<T, W>.on(dev).launch(grid, (px, pw, po, rows, inputs, outputs, terms, kChunk)))
+                } else {
+                    let parts = alloc<T>(dev, splits * n)
+                    var mem1 = Use.new()
+                    let (qx, qw, qp) = (mem1.read(flat(x)), mem1.read(flat(w)), mem1.write(&parts))
+                    mem1.send(linearTilesBf16CudaK<T, W>.on(dev).launch(grid, (qx, qw, qp, rows, inputs, outputs, terms, kChunk)))
+                    let (rp, ro) = (mem.read(&parts), po)
+                    mem.send(sumPartsK<T>.on(dev).launch(n, (rp, ro, n, splits)))
+                }
             } else if rows >= 8 && T.DTYPE == DType.Float16 && W.DTYPE == DType.Float16 {
                 let grid = gpu.Grid.groups((outputs.divCeil(64), rows.divCeil(64)), 128)
                 mem.send(linearTilesF16CudaK<T, W>.on(dev).launch(grid, (px, pw, po, rows, inputs, outputs)))
             } else if rows >= 8 {
-                let grid = gpu.Grid.groups((outputs.divCeil(128), rows.divCeil(64)), 256)
-                mem.send(linearTilesF32CudaK<T, W>.on(dev).launch(grid, (px, pw, po, rows, inputs, outputs)))
+                // Exact float32: few row tiles leave most SMs idle, so split
+                // the inputs as above. Sums in another order than one part
+                // would, by about 1e-7.
+                let tiles = outputs.divCeil(128) * rows.divCeil(64)
+                var splits: uint = 1
+                while tiles * splits < gemmGroups && inputs / (splits * 2) >= 256 && (inputs / (splits * 2)) % 16 == 0 {
+                    splits *= 2
+                }
+                let kChunk = (inputs / splits).max(1)
+                let grid = gpu.Grid.groups((outputs.divCeil(128), rows.divCeil(64) * splits), 256)
+                if splits == 1 {
+                    mem.send(linearTilesF32CudaK<T, W>.on(dev).launch(grid, (px, pw, po, rows, inputs, outputs, inputs.max(1))))
+                } else {
+                    let parts = alloc<T>(dev, splits * n)
+                    var mem1 = Use.new()
+                    let (qx, qw, qp) = (mem1.read(flat(x)), mem1.read(flat(w)), mem1.write(&parts))
+                    mem1.send(linearTilesF32CudaK<T, W>.on(dev).launch(grid, (qx, qw, qp, rows, inputs, outputs, kChunk)))
+                    let rp = mem.read(&parts)
+                    mem.send(sumPartsK<T>.on(dev).launch(n, (rp, po, n, splits)))
+                }
+            } else if rows > 1 && T.DTYPE == DType.Float32 && W.DTYPE == DType.Bfloat16 && inputs % 4 == 0 {
+                let grid = gpu.Grid.groups((outputs.divCeil(4), rows.divCeil(8)), 64)
+                mem.send(linearGemvRowsCudaK<T, W>.on(dev).launch(grid, (px, pw, po, rows, inputs, outputs)))
             } else {
                 let grid = gpu.Grid.groups((outputs.divCeil(4), rows), 64)
                 mem.send(linearGemvCudaK<T, W>.on(dev).launch(grid, (px, pw, po, inputs, outputs)))
@@ -265,6 +337,8 @@ public func rmsNorm<T: Float, W: Float>(x: &Tensor<T>, w: &Tensor<W>, eps: float
         let (px, pw, po) = (mem.read(flat(x)), mem.read(flat(w)), mem.write(&buffer))
         if dev.backend() == gpu.Backend.Cpu {
             mem.send(rmsNormK<T, W>.on(dev).launch(rows, (px, pw, po, eps, rows, dim)))
+        } else if dev.backend() == gpu.Backend.Cuda && rows <= wideNormRows {
+            mem.send(rmsNormWideCudaK<T, W>.on(dev).launch(rows * wideNormThreads, (px, pw, po, eps, dim)))
         } else {
             mem.send(rmsNormSharedK<T, W>.on(dev).launch(rows * shareThreads, (px, pw, po, eps, dim)))
         }
@@ -294,7 +368,11 @@ public func addRmsNorm<T: Float, W: Float>(x: &Tensor<T>, delta: &Tensor<T>, w: 
         var mem = Use.new()
         let (px, pd, pw) = (mem.read(flat(x)), mem.read(flat(delta)), mem.read(flat(w)))
         let (ps, pn) = (mem.write(&sumBuf), mem.write(&normBuf))
-        mem.send(addRmsNormSharedK<T, W>.on(dev).launch(rows * shareThreads, (px, pd, pw, ps, pn, eps, dim)))
+        if dev.backend() == gpu.Backend.Cuda && rows <= wideNormRows {
+            mem.send(addRmsNormWideCudaK<T, W>.on(dev).launch(rows * wideNormThreads, (px, pd, pw, ps, pn, eps, dim)))
+        } else {
+            mem.send(addRmsNormSharedK<T, W>.on(dev).launch(rows * shareThreads, (px, pd, pw, ps, pn, eps, dim)))
+        }
     }
     (Tensor { buffer: sumBuf, layout: Layout.contiguous(sx) }, Tensor { buffer: normBuf, layout: Layout.contiguous(sx) })
 }

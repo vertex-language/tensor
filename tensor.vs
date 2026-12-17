@@ -17,7 +17,8 @@
 package tensor
 
 import "gpu"
-import { sizeOf } from "mem"
+import { sizeOf, transmute } from "mem"
+import { copyNonoverlapping } from "ptr"
 import { Arc, OnceLock } from "sync"
 import { Result as CoreResult } from "result"
 import { Debug, Display, Formatter, Result as FmtResult } from "fmt"
@@ -112,8 +113,16 @@ implement<a> On<a> {
             panic("tensor: {} values don't fill shape {} ({} elements)", data.len(), shape, shape.numel())
         }
         var host: Vec<T.Storage> = Vec.withCapacity(data.len())
-        for &x in data {
-            host.push(x.toStorage())
+        if sameBits<T>() {
+            // One copy instead of a push per element.
+            unsafe {
+                copyNonoverlapping(data.asPtr() as *const T.Storage, host.asMutPtr(), data.len())
+                host.setLen(data.len())
+            }
+        } else {
+            for &x in data {
+                host.push(x.toStorage())
+            }
         }
         if host.isEmpty() {
             return Tensor { buffer: alloc<T>(self.dev, 0), layout: Layout.contiguous(shape) }
@@ -384,8 +393,19 @@ implement<T: Element> Tensor<T> {
             finishBlocking()?
             c.buffer.downloadBlocking()?
         }
-        var out: Vec<T> = Vec.withCapacity(self.numel())
-        for i in 0..self.numel() {
+        if sameBits<T>() {
+            // The downloaded storage already holds `T`'s bits, so hand it
+            // back as is. Converting it a push at a time took 2 ms for
+            // 151,936 logits, ten times the PCIe copy, and a second `Vec`
+            // costs page faults on every page.
+            // A buffer can hold more than the tensor: an empty one keeps one element.
+            var raw = raw
+            raw.truncate(self.numel())
+            return Ok(unsafe { transmute<Vec<T.Storage>, Vec<T>>(raw) })
+        }
+        let n = self.numel()
+        var out: Vec<T> = Vec.withCapacity(n)
+        for i in 0..n {
             out.push(T.fromStorage(raw[i]))
         }
         Ok(out)
@@ -486,4 +506,10 @@ func pushIndent(s: &mut String, depth: uint) {
     for _ in 0..depth {
         s.pushStr(" ")
     }
+}
+
+/// Whether `T` is stored on the device as its own bits, so a host copy needs
+/// no conversion: every element type except `bool`.
+func sameBits<T: Element>() -> bool {
+    T.DTYPE != DType.Bool && sizeOf<T>() == sizeOf<T.Storage>()
 }

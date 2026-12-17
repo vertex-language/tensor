@@ -234,6 +234,11 @@ public func sdpa<T: Float, K: Float>(q: &Tensor<T>, k: &Tensor<K>, v: &Tensor<K>
             let (rpo, rpt, rpn, po) = (mem2.read(&partOut), mem2.read(&partTop), mem2.read(&partTotal), mem2.write(&buffer))
             let grid2 = gpu.Grid.groups(rows, 128)
             mem2.send(sdpaCombineCudaK<T>.on(dev).launch(grid2, (rpo, rpt, rpn, po, dim, splits)))
+        } else if dev.backend() == gpu.Backend.Cuda && seq >= 16 && dim == 128 {
+            var mem = Use.new()
+            let (pq, pk, pv, po) = (mem.read(flat(q)), mem.read(flat(k)), mem.read(flat(v)), mem.write(&buffer))
+            let grid = gpu.Grid.groups((seq.divCeil(16), sq.dims[0] * heads), 512)
+            mem.send(sdpaPrefillTileK<T, K>.on(dev).launch(grid, (pq, pk, pv, po, dims)))
         } else if dev.backend() == gpu.Backend.Cuda && seq >= 16 && (dim == 64 || dim == 128) {
             var mem = Use.new()
             let (pq, pk, pv, po) = (mem.read(flat(q)), mem.read(flat(k)), mem.read(flat(v)), mem.write(&buffer))
@@ -465,9 +470,23 @@ public func sdpaDecodeIndirect<T: Float, K: Float>(
     }
     let scale = opts.scale.unwrapOr(1.0 / (dim as float32).sqrt())
     let dims = SdpaDims { seq: 1, heads, kvHeads, dim, keyCap, keyLen: 0, causal, window, scale, cap: opts.logitCap.unwrapOr(0.0) }
-    let splits: uint = 8
     let rows = heads
     let buffer = alloc<T>(dev, sq.numel())
+    let share = heads / kvHeads
+    if dim == 128 && (share == 1 || share == 2 || share == 4) {
+        let partOut = alloc<float32>(dev, rows * decodeSplits * dim)
+        let partTop = alloc<float32>(dev, rows * decodeSplits)
+        let partTotal = alloc<float32>(dev, rows * decodeSplits)
+        var mem1 = Use.new()
+        let (pq, pk, pv, ps) = (mem1.read(flat(q)), mem1.read(flat(k)), mem1.read(flat(v)), mem1.read(flat(state)))
+        let (ppo, ppt, ppn) = (mem1.write(&partOut), mem1.write(&partTop), mem1.write(&partTotal))
+        mem1.send(sdpaDecodeTileK<T, K>.on(dev).launch(gpu.Grid.groups((kvHeads, decodeSplits), 128), (pq, pk, pv, ps, ppo, ppt, ppn, dims)))
+        var mem2 = Use.new()
+        let (rpo, rpt, rpn, po) = (mem2.read(&partOut), mem2.read(&partTop), mem2.read(&partTotal), mem2.write(&buffer))
+        mem2.send(sdpaCombineCudaK<T>.on(dev).launch(gpu.Grid.groups(rows, 128), (rpo, rpt, rpn, po, dim, decodeSplits)))
+        return Some(Tensor { buffer, layout: Layout.contiguous(sq) })
+    }
+    let splits: uint = 8
     let partOut = alloc<float32>(dev, rows * splits * dim)
     let partTop = alloc<float32>(dev, rows * splits)
     let partTotal = alloc<float32>(dev, rows * splits)
