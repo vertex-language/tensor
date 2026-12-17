@@ -8,6 +8,7 @@ package tensor_tests
 
 import "gpu"
 import "tensor"
+import "thread"
 import { Tensor, Shape, DType } from "tensor"
 
 /// Every element of `got` within `tol` (absolute, plus relative) of `want`.
@@ -15,7 +16,8 @@ func assertClose(got: &[float64], want: &[float64], tol: float64) {
     assertEq(got.len(), want.len())
     for i in 0..got.len() {
         let err = (got[i] - want[i]).abs()
-        if err > tol * (1.0 + want[i].abs()) {
+        // Not `>`, which is false for NaN.
+        if !(err <= tol * (1.0 + want[i].abs())) {
             panic("element {}: got {}, want {} (off by {:e})", i, got[i], want[i], err)
         }
     }
@@ -250,6 +252,63 @@ func linearMatchesMatmul() {
     assertEq(f64s(&tensor.linear(&tensor.zeros<float32>(&[2, 0]), &tensor.zeros<float32>(&[2, 0]))), vec[0.0; 4])
 }
 
+/// `linear` and `rmsNorm` against the host, for sizes that leave part of a run
+/// of 16, a pair of outputs, or a tile of 32 by 64 by 32 unused.
+@test
+func linearAtEverySize() {
+    for rows in [1 as uint, 2, 3, 4, 5, 31, 32, 33, 70] {
+        for (inputs, outputs) in [(1 as uint, 1 as uint), (3, 64), (15, 2), (16, 65), (17, 3), (32, 63), (33, 129), (100, 7), (1030, 5)] {
+            checkLinear<float32, bfloat16>(rows, inputs, outputs)
+        }
+    }
+    checkLinear<float32, float32>(40, 50, 70)
+    checkLinear<float16, float16>(40, 50, 70)
+    checkLinear<bfloat16, float32>(3, 50, 70)
+    // No inputs: every sum is empty, also where memory is used again.
+    let _ = tensor.ones<float32>(&[40, 70])
+    assertEq(f64s(&tensor.linear(&tensor.zeros<float32>(&[40, 0]), &tensor.zeros<float32>(&[70, 0]))), vec[0.0; 2800])
+}
+
+/// Small whole numbers, whose sums are exact in every type.
+func checkLinear<T: tensor.Float, W: tensor.Float>(rows: uint, inputs: uint, outputs: uint) {
+    let value = func(i: uint, seed: uint) -> float64 { ((i * seed + i / 7) % 3) as float64 - 1.0 }
+    var x: Vec<T> = Vec.new()
+    for i in 0..rows * inputs {
+        x.push(T.fromFloat64(value(i, 5)))
+    }
+    var w: Vec<W> = Vec.new()
+    for i in 0..outputs * inputs {
+        w.push(W.fromFloat64(value(i, 11)))
+    }
+    var want: Vec<float64> = Vec.new()
+    for r in 0..rows {
+        for o in 0..outputs {
+            var sum = 0.0
+            for i in 0..inputs {
+                sum += value(r * inputs + i, 5) * value(o * inputs + i, 11)
+            }
+            want.push(sum)
+        }
+    }
+    let y = tensor.linear(&tensor.fromSlice(&x[..], &[rows, inputs]), &tensor.fromSlice(&w[..], &[outputs, inputs]))
+    let got = f64s(&y)
+    for i in 0..want.len() {
+        if got[i] != want[i] {
+            panic("{rows} x {inputs} to {outputs}: [{}, {}] is {}, not {}", i / outputs, i % outputs, got[i], want[i])
+        }
+    }
+}
+
+@test
+func rmsNormAtEverySize() {
+    for dim in [1 as uint, 5, 16, 17, 64, 100, 1030] {
+        let x = tensor.arange<float32>(0.0, (3 * dim) as float64, 1.0).reshape(&[3, dim]).sin()
+        let w = tensor.linspace<float32>(0.5, 2.0, dim)
+        let want = f64s(&(&(&x * &((&x * &x).mean(tensor.keep(-1)) + 0.01f32).rsqrt()) * &w))
+        assertClose(&f64s(&tensor.rmsNorm(&x, &w, 0.01)), &want[..], 2e-6)
+    }
+}
+
 @test
 func rmsNormMatchesItsFormula() {
     let x = tensor.arange<float32>(-7.0, 14.0, 1.0).reshape(&[3, 7])
@@ -402,6 +461,74 @@ func errorKind(r: tensor.Result<Tensor<float32>>) -> &static string {
         Ok(_) => "none"
         Err(tensor.Error.Device(_)) => "Device"
         Err(tensor.Error.Shape(_)) => "Shape"
+    }
+}
+
+/// Kernels run in the order they're launched, however many are waiting, and
+/// memory isn't used again while one still needs it.
+@test
+func launchesRunInOrder() {
+    let n: uint = 100_000
+    var x = tensor.zeros<float32>(&[n])
+    var cache = tensor.zeros<float32>(&[300, 4])
+    for i in 0..300 {
+        x = &x + 1.0f32
+        // Dropped at once, for the next round to use.
+        let row = tensor.full<float32>(&[1, 4], i as float32)
+        cache.writeAt(0, i, &row)
+    }
+    for v in x.toVecBlocking().unwrap() {
+        assertEq(v, 300.0)
+    }
+    let rows = cache.toVecBlocking().unwrap()
+    for i in 0..1200 {
+        assertEq(rows[i], (i / 4) as float32)
+    }
+    tensor.finishBlocking().unwrap()
+}
+
+/// `zeros` are zeros in memory that held something else.
+@test
+func usedMemoryIsCleared() {
+    for _ in 0..3 {
+        let _ = tensor.full<float32>(&[777], 5.0)
+        assertEq(tensor.zeros<float32>(&[777]).sum(..).itemBlocking().unwrap(), 0.0)
+        assertEq(tensor.tryZeros<float32>(&[777]).unwrap().sum(..).itemBlocking().unwrap(), 0.0)
+    }
+}
+
+/// A kernel that panics is reported once, by the next read, and the program
+/// can go on.
+@test
+func failedKernelsAreReported() {
+    let x = tensor.arange<float32>(0.0, 12.0, 1.0).reshape(&[4, 3])
+    let ids = tensor.fromSlice(&[1u32, 4], &[2])
+    tensor.finishBlocking().unwrap()
+    if x.device().backend() == gpu.Backend.Cpu {
+        // Runs at once there, and panics in `take`.
+        return
+    }
+    assert(x.take(&ids).toVecBlocking().isErr())
+    tensor.finishBlocking().unwrap()
+    assertEq(f64s(&(&x + 1.0f32))[11], 12.0)
+    let _ = x.take(&ids)
+    assert(tensor.finishBlocking().isErr())
+}
+
+@test
+func threadsShareTheDevice() {
+    var threads = Vec.new()
+    for t in 0..4 {
+        threads.push(thread.spawn(func() -> bool {
+            var x = tensor.full<float32>(&[5000], t as float32)
+            for _ in 0..100 {
+                x = &x + 1.0f32
+            }
+            x.toVecBlocking().unwrap() == vec[t as float32 + 100.0; 5000]
+        }))
+    }
+    for t in threads {
+        assert(t.join().unwrap())
     }
 }
 

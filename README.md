@@ -72,7 +72,7 @@ func onDevice(dev: &gpu.Device) -> tensor.Result<()> {
 | Element types | `float32`, `float16`, `bfloat16`, `int32`, `uint32` (`Element`, `Numeric`, `Float`; runtime `DType`) |
 | Creation | `zeros`, `ones`, `full`, `arange`, `linspace`, `eye`, `fromSlice`, `tensor.on(&dev)` |
 | Loading | `tryUpload`, `tryZeros` (an `Err` when memory runs out), `Tensor.fromBuffer`, `buffer()` |
-| Reading | `toVecBlocking`, `itemBlocking`; `{}` prints values, `{:?}` prints dtype, shape, and device |
+| Reading | `toVecBlocking`, `itemBlocking`; `{}` prints values, `{:?}` prints dtype, shape, and device; `tensor.finishBlocking()` waits without reading |
 | Arithmetic | `+`, `-`, `*`, `/` with broadcasting and scalars, unary `-`, `maximum`, `minimum`, `clamp`, `abs` |
 | Math | `exp`, `log`, `sqrt`, `rsqrt`, `tanh`, `sigmoid`, `sin`, `cos`, `pow`, `powScalar` |
 | Reductions | `sum`, `max`, `min`, `mean` over `..` or an axis (with `tensor.keep(...)` to keep size 1) |
@@ -105,9 +105,15 @@ func silu(x: &Tensor<float32>) -> Tensor<float32> {
 }
 ```
 
+### When Work Happens
+
+Operations send their kernel to the GPU and return without waiting for it. The GPU runs them in order, and the program waits when it reads a tensor. To time something, call `tensor.finishBlocking()` before and after it.
+
+A kernel that fails, such as `take` with an id past the last row, is reported later: as an `Err` from the next read or `finishBlocking()`, or as a panic in the next operation. On the CPU fallback, the operation itself waits, and panics.
+
 ### Running Out of Memory
 
-Operators panic on a device error. `tryUpload` and `tryZeros` return an `Err` instead, for allocations that may not fit, such as model weights. On the CPU fallback, running out of memory still ends the program.
+Operators panic on a device error. `tryUpload` and `tryZeros` return an `Err` instead, for allocations that may not fit, such as model weights. Up to 256 MB of memory from dropped results is kept for later ones. On the CPU fallback, running out of memory still ends the program.
 
 ## Examples
 

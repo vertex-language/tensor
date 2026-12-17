@@ -10,6 +10,29 @@ import "gpu"
 // Ops are types with a static `apply` (`AddOp`, `ExpOp`, ...), so a kernel
 // instance is one (op, type) pair with the op inlined.
 
+// Layouts are passed by reference: a struct passed by value is copied into
+// each thread, which takes longer than most of these kernels.
+
+/// `l.offsetOf(i)`, for a layout in device memory. Metal needs a function to
+/// have all its pointers in one kind of memory, and kernels in other packages
+/// may call `offsetOf` on a copy.
+@inline
+func offsetIn(l: &Layout, i: uint) -> uint {
+    if l.contiguous {
+        return l.offset + i
+    }
+    var rem = i
+    var off = l.offset as int
+    var ax = l.shape.rank
+    while ax > 0 {
+        ax -= 1
+        let d = l.shape.dims[ax]
+        off += ((rem % d) as int) * l.strides[ax]
+        rem = rem / d
+    }
+    off as uint
+}
+
 /// An element-wise operation on one operand.
 public trait UnaryOp<T: Element> {
     func apply(a: T.Storage) -> T.Storage
@@ -32,29 +55,29 @@ public trait ReduceOp<T: Numeric> {
 
 /// out[i] = a[la.offsetOf(i)]: makes any layout contiguous.
 @groupSize(256)
-kernel func copyK<T: Element>(a: &[T.Storage], la: Layout, out: &mut [T.Storage], n: uint) {
+kernel func copyK<T: Element>(a: &[T.Storage], la: &Layout, out: &mut [T.Storage], n: uint) {
     let i = gpu.index()
     if i < n {
-        out[i] = a[la.offsetOf(i)]
+        out[i] = a[offsetIn(la, i)]
     }
 }
 
-/// out[lout.offsetOf(i)] = a[la.offsetOf(i)], converted to `U`: writes part
+/// out[offsetIn(lout, i)] = a[la.offsetOf(i)], converted to `U`: writes part
 /// of a tensor.
 @groupSize(256)
-kernel func writeK<T: Numeric, U: Numeric>(a: &[T.Storage], la: Layout, out: &mut [U.Storage], lout: Layout, n: uint) {
+kernel func writeK<T: Numeric, U: Numeric>(a: &[T.Storage], la: &Layout, out: &mut [U.Storage], lout: &Layout, n: uint) {
     let i = gpu.index()
     if i < n {
-        out[lout.offsetOf(i)] = T.castTo<U>(a[la.offsetOf(i)])
+        out[offsetIn(lout, i)] = T.castTo<U>(a[offsetIn(la, i)])
     }
 }
 
 /// out[i] = a[i], converted to `U`.
 @groupSize(256)
-kernel func castK<T: Numeric, U: Numeric>(a: &[T.Storage], la: Layout, out: &mut [U.Storage], n: uint) {
+kernel func castK<T: Numeric, U: Numeric>(a: &[T.Storage], la: &Layout, out: &mut [U.Storage], n: uint) {
     let i = gpu.index()
     if i < n {
-        out[i] = T.castTo<U>(a[la.offsetOf(i)])
+        out[i] = T.castTo<U>(a[offsetIn(la, i)])
     }
 }
 
@@ -62,14 +85,14 @@ kernel func castK<T: Numeric, U: Numeric>(a: &[T.Storage], la: Layout, out: &mut
 /// last row fails the launch, by the kernel's own bounds check.
 @groupSize(256)
 kernel func takeK<T: Element>(
-    a: &[T.Storage], la: Layout,
-    ids: &[uint32], lids: Layout,
+    a: &[T.Storage], la: &Layout,
+    ids: &[uint32], lids: &Layout,
     out: &mut [T.Storage], width: uint, n: uint,
 ) {
     let i = gpu.index()
     if i < n {
-        let row = ids[lids.offsetOf(i / width)] as uint
-        out[i] = a[la.offsetOf(row * width + i % width)]
+        let row = ids[offsetIn(lids, i / width)] as uint
+        out[i] = a[offsetIn(la, row * width + i % width)]
     }
 }
 
@@ -84,41 +107,41 @@ kernel func fillK<T: Element>(v: T.Storage, out: &mut [T.Storage], n: uint) {
 
 /// out[i] = Op(a[i]).
 @groupSize(256)
-kernel func unaryK<T: Element, Op: UnaryOp<T>>(a: &[T.Storage], la: Layout, out: &mut [T.Storage], n: uint) {
+kernel func unaryK<T: Element, Op: UnaryOp<T>>(a: &[T.Storage], la: &Layout, out: &mut [T.Storage], n: uint) {
     let i = gpu.index()
     if i < n {
-        out[i] = Op.apply(a[la.offsetOf(i)])
+        out[i] = Op.apply(a[offsetIn(la, i)])
     }
 }
 
 /// out[i] = Op(a[i], b[i]), with broadcasting done in the layouts.
 @groupSize(256)
 kernel func binaryK<T: Element, Op: BinaryOp<T>>(
-    a: &[T.Storage], la: Layout,
-    b: &[T.Storage], lb: Layout,
+    a: &[T.Storage], la: &Layout,
+    b: &[T.Storage], lb: &Layout,
     out: &mut [T.Storage], n: uint,
 ) {
     let i = gpu.index()
     if i < n {
-        out[i] = Op.apply(a[la.offsetOf(i)], b[lb.offsetOf(i)])
+        out[i] = Op.apply(a[offsetIn(la, i)], b[offsetIn(lb, i)])
     }
 }
 
 /// out[i] = Op(a[i], s): a scalar operand, without uploading it.
 @groupSize(256)
-kernel func scalarK<T: Element, Op: BinaryOp<T>>(a: &[T.Storage], la: Layout, s: T.Storage, out: &mut [T.Storage], n: uint) {
+kernel func scalarK<T: Element, Op: BinaryOp<T>>(a: &[T.Storage], la: &Layout, s: T.Storage, out: &mut [T.Storage], n: uint) {
     let i = gpu.index()
     if i < n {
-        out[i] = Op.apply(a[la.offsetOf(i)], s)
+        out[i] = Op.apply(a[offsetIn(la, i)], s)
     }
 }
 
 /// out[i] = Op(s, a[i]): a scalar on the left (`2.0 - &x`).
 @groupSize(256)
-kernel func scalarLeftK<T: Element, Op: BinaryOp<T>>(s: T.Storage, a: &[T.Storage], la: Layout, out: &mut [T.Storage], n: uint) {
+kernel func scalarLeftK<T: Element, Op: BinaryOp<T>>(s: T.Storage, a: &[T.Storage], la: &Layout, out: &mut [T.Storage], n: uint) {
     let i = gpu.index()
     if i < n {
-        out[i] = Op.apply(s, a[la.offsetOf(i)])
+        out[i] = Op.apply(s, a[offsetIn(la, i)])
     }
 }
 
@@ -126,7 +149,7 @@ kernel func scalarLeftK<T: Element, Op: BinaryOp<T>>(s: T.Storage, a: &[T.Storag
 /// layout with the reduced axis moved last): out[r] combines elements
 /// `r * cols ..< (r + 1) * cols`, one thread per row.
 @groupSize(64)
-kernel func reduceRowsK<T: Numeric, Op: ReduceOp<T>>(a: &[T.Storage], la: Layout, rows: uint, cols: uint, out: &mut [T.Storage]) {
+kernel func reduceRowsK<T: Numeric, Op: ReduceOp<T>>(a: &[T.Storage], la: &Layout, rows: uint, cols: uint, out: &mut [T.Storage]) {
     let r = gpu.index()
     if r < rows {
         // `while`, not `for`: range iterators aren't inlined into kernels.
@@ -134,7 +157,7 @@ kernel func reduceRowsK<T: Numeric, Op: ReduceOp<T>>(a: &[T.Storage], la: Layout
         let base = r * cols
         var c: uint = 0
         while c < cols {
-            acc = Op.combine(acc, a[la.offsetOf(base + c)])
+            acc = Op.combine(acc, a[offsetIn(la, base + c)])
             c += 1
         }
         out[r] = Op.finish(acc, cols)
@@ -179,8 +202,8 @@ kernel func mergeK<T: Numeric, Op: ReduceOp<T>>(parts: &[Op.Acc], n: uint, out: 
 /// the operands' layouts broadcast to `[batch, m, k]` and `[batch, k, n]`.
 @groupSize(256)
 kernel func matmulK<T: Numeric>(
-    a: &[T.Storage], la: Layout,
-    b: &[T.Storage], lb: Layout,
+    a: &[T.Storage], la: &Layout,
+    b: &[T.Storage], lb: &Layout,
     out: &mut [T.Storage],
     dims: MatmulDims,
 ) {
@@ -193,8 +216,8 @@ kernel func matmulK<T: Numeric>(
         var acc = T.accZero()
         var kk: uint = 0
         while kk < dims.k {
-            let x = a[la.offsetOf((bt * dims.m + i) * dims.k + kk)]
-            let y = b[lb.offsetOf((bt * dims.k + kk) * dims.n + j)]
+            let x = a[offsetIn(la, (bt * dims.m + i) * dims.k + kk)]
+            let y = b[offsetIn(lb, (bt * dims.k + kk) * dims.n + j)]
             acc = T.accMulAdd(acc, x, y)
             kk += 1
         }

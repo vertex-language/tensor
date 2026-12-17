@@ -1,6 +1,7 @@
 package tensor
 
 import "gpu"
+import { Arc } from "sync"
 import { Add, Sub, Mul, Div, Neg, RangeFull } from "ops"
 
 // ---- Op types ----------------------------------------------------------
@@ -134,27 +135,33 @@ public func binary<T: Element, Op: BinaryOp<T>>(a: &Tensor<T>, b: &Tensor<T>) ->
     let la = a.layout.broadcastTo(&shape)
     let lb = b.layout.broadcastTo(&shape)
     let n = shape.numel()
-    var buffer = alloc<T>(a.device(), n)
+    let buffer = alloc<T>(a.device(), n)
     if n > 0 {
-        check(binaryK<T, Op>.on(a.device()).launchBlocking(n, (&a.buffer, la, &b.buffer, lb, &mut buffer, n)))
+        var mem = Use.new()
+        let launch = binaryK<T, Op>.on(a.device()).launch(n, (mem.read(&a.buffer), mem.lend(&la), mem.read(&b.buffer), mem.lend(&lb), mem.write(&buffer), n))
+        mem.send(launch)
     }
     Tensor { buffer, layout: Layout.contiguous(shape) }
 }
 
 func scalar<T: Element, Op: BinaryOp<T>>(a: &Tensor<T>, s: T) -> Tensor<T> {
     let n = a.numel()
-    var buffer = alloc<T>(a.device(), n)
+    let buffer = alloc<T>(a.device(), n)
     if n > 0 {
-        check(scalarK<T, Op>.on(a.device()).launchBlocking(n, (&a.buffer, a.layout, s.toStorage(), &mut buffer, n)))
+        var mem = Use.new()
+        let launch = scalarK<T, Op>.on(a.device()).launch(n, (mem.read(&a.buffer), mem.lend(&a.layout), s.toStorage(), mem.write(&buffer), n))
+        mem.send(launch)
     }
     Tensor { buffer, layout: Layout.contiguous(a.layout.shape) }
 }
 
 func scalarLeft<T: Element, Op: BinaryOp<T>>(s: T, a: &Tensor<T>) -> Tensor<T> {
     let n = a.numel()
-    var buffer = alloc<T>(a.device(), n)
+    let buffer = alloc<T>(a.device(), n)
     if n > 0 {
-        check(scalarLeftK<T, Op>.on(a.device()).launchBlocking(n, (s.toStorage(), &a.buffer, a.layout, &mut buffer, n)))
+        var mem = Use.new()
+        let launch = scalarLeftK<T, Op>.on(a.device()).launch(n, (s.toStorage(), mem.read(&a.buffer), mem.lend(&a.layout), mem.write(&buffer), n))
+        mem.send(launch)
     }
     Tensor { buffer, layout: Layout.contiguous(a.layout.shape) }
 }
@@ -174,12 +181,17 @@ func scalarLeft<T: Element, Op: BinaryOp<T>>(s: T, a: &Tensor<T>) -> Tensor<T> {
 /// ```
 public func unary<T: Element, Op: UnaryOp<T>>(a: &Tensor<T>) -> Tensor<T> {
     let n = a.numel()
-    var buffer = alloc<T>(a.device(), n)
+    let buffer = alloc<T>(a.device(), n)
     if n > 0 {
-        check(unaryK<T, Op>.on(a.device()).launchBlocking(n, (&a.buffer, a.layout, &mut buffer, n)))
+        var mem = Use.new()
+        let launch = unaryK<T, Op>.on(a.device()).launch(n, (mem.read(&a.buffer), mem.lend(&a.layout), mem.write(&buffer), n))
+        mem.send(launch)
     }
     Tensor { buffer, layout: Layout.contiguous(a.layout.shape) }
 }
+
+/// Rows of `x` from which tiles are faster than pairs, on Metal.
+const tileRows: uint = 4
 
 /// `x @ wᵀ`: a linear layer's product. `x` is `[..., inputs]` and `w` is
 /// `[outputs, inputs]`, as PyTorch and Hugging Face store weights, and the
@@ -195,9 +207,19 @@ public func linear<T: Float, W: Float>(x: &Tensor<T>, w: &Tensor<W>) -> Tensor<T
     var shape = sx
     shape.dims[sx.rank - 1] = outputs
     let n = shape.numel()
-    var buffer = alloc<T>(x.device(), n)
+    let buffer = alloc<T>(x.device(), n)
     if n > 0 {
-        check(linearK<T, W>.on(x.device()).launchBlocking(n, (flat(x), flat(w), &mut buffer, inputs, outputs, n)))
+        let (dev, rows) = (x.device(), n / outputs)
+        var mem = Use.new()
+        let (px, pw, po) = (mem.read(flat(x)), mem.read(flat(w)), mem.write(&buffer))
+        if dev.backend() == gpu.Backend.Cpu {
+            mem.send(linearK<T, W>.on(dev).launch(n, (px, pw, po, inputs, outputs, n)))
+        } else if dev.backend() == gpu.Backend.Metal && rows >= tileRows {
+            let tiles = rows.divCeil(32) * outputs.divCeil(64)
+            mem.send(linearTilesK<T, W>.on(dev).launch(tiles * 128, (px, pw, po, rows, inputs, outputs)))
+        } else {
+            mem.send(linearPairsK<T, W>.on(dev).launch(rows * outputs.divCeil(2) * shareThreads, (px, pw, po, inputs, outputs)))
+        }
     }
     Tensor { buffer, layout: Layout.contiguous(shape) }
 }
@@ -212,16 +234,23 @@ public func rmsNorm<T: Float, W: Float>(x: &Tensor<T>, w: &Tensor<W>, eps: float
         panic("tensor: rmsNorm needs [..., dim] and [dim], and got {} and {}", sx, sw)
     }
     let (n, dim) = (sx.numel(), sw.dims[0])
-    var buffer = alloc<T>(x.device(), n)
+    let buffer = alloc<T>(x.device(), n)
     if n > 0 {
-        check(rmsNormK<T, W>.on(x.device()).launchBlocking(n / dim, (flat(x), flat(w), &mut buffer, eps, n / dim, dim)))
+        let (dev, rows) = (x.device(), n / dim)
+        var mem = Use.new()
+        let (px, pw, po) = (mem.read(flat(x)), mem.read(flat(w)), mem.write(&buffer))
+        if dev.backend() == gpu.Backend.Cpu {
+            mem.send(rmsNormK<T, W>.on(dev).launch(rows, (px, pw, po, eps, rows, dim)))
+        } else {
+            mem.send(rmsNormSharedK<T, W>.on(dev).launch(rows * shareThreads, (px, pw, po, eps, dim)))
+        }
     }
     Tensor { buffer, layout: Layout.contiguous(sx) }
 }
 
 /// `a`'s memory, for the kernels that index it directly instead of through a
 /// `Layout`, which costs them several times the time.
-func flat<a, T: Element>(a: &a Tensor<T>) -> &a gpu.Buffer<T.Storage> {
+func flat<a, T: Element>(a: &a Tensor<T>) -> &a Arc<Memory<T.Storage>> {
     if !a.layout.contiguous || a.layout.offset != 0 {
         panic("tensor: this op needs a contiguous tensor; call `contiguous` first")
     }
@@ -230,7 +259,7 @@ func flat<a, T: Element>(a: &a Tensor<T>) -> &a gpu.Buffer<T.Storage> {
 
 func sameDevice<T: Element, U: Element>(a: &Tensor<T>, b: &Tensor<U>) {
     let (da, db) = (a.device(), b.device())
-    if da.backend() != db.backend() || da.name() != db.name() {
+    if !sameAs(da, db) {
         panic("tensor: operands are on different devices, {} ({}) and {} ({}); copy one with `to`", da.name(), da.backend(), db.name(), db.backend())
     }
 }
@@ -282,18 +311,24 @@ func reduce<T: Numeric, Op: ReduceOp<T>, A: IntoAxes>(a: &Tensor<T>, axes: A) ->
     match axis {
         None => {
             let n = shape.numel()
-            var out = alloc<T>(dev, 1)
+            let out = alloc<T>(dev, 1)
             if n > twoPassAbove {
                 let parts = (n + reduceChunk - 1) / reduceChunk
-                var partial = match dev.zeros<Op.Acc>(parts) {
-                    Ok(b) => b
+                let partial = match Memory<Op.Acc>.forResult(dev, parts) {
+                    Ok(b) => Arc.new(b)
                     Err(e) => panic("tensor: can't allocate {} partial results: {:?}", parts, e)
                 }
                 let src = a.clone().contiguous()
-                check(partialsK<T, Op>.on(dev).launchBlocking(parts, (&src.buffer, n, reduceChunk, &mut partial)))
-                check(mergeK<T, Op>.on(dev).launchBlocking(1, (&partial, n, &mut out)))
+                var mem = Use.new()
+                let launch = partialsK<T, Op>.on(dev).launch(parts, (mem.read(&src.buffer), n, reduceChunk, mem.write(&partial)))
+                mem.send(launch)
+                var mem = Use.new()
+                let launch = mergeK<T, Op>.on(dev).launch(1, (mem.read(&partial), n, mem.write(&out)))
+                mem.send(launch)
             } else {
-                check(reduceRowsK<T, Op>.on(dev).launchBlocking(1, (&a.buffer, a.layout, 1 as uint, n, &mut out)))
+                var mem = Use.new()
+                let launch = reduceRowsK<T, Op>.on(dev).launch(1, (mem.read(&a.buffer), mem.lend(&a.layout), 1 as uint, n, mem.write(&out)))
+                mem.send(launch)
             }
             let rank = if keepDims { shape.rank } else { 0 }
             var s = Shape.scalar()
@@ -313,10 +348,12 @@ func reduce<T: Numeric, Op: ReduceOp<T>, A: IntoAxes>(a: &Tensor<T>, axes: A) ->
                 outShape.dims[shape.rank - 1] = 1
                 outShape.rank = shape.rank - 1
             }
-            var out = alloc<T>(dev, rows)
+            let out = alloc<T>(dev, rows)
             if rows > 0 {
                 let la = a.layout.moveAxisLast(ax)
-                check(reduceRowsK<T, Op>.on(dev).launchBlocking(rows, (&a.buffer, la, rows, cols, &mut out)))
+                var mem = Use.new()
+                let launch = reduceRowsK<T, Op>.on(dev).launch(rows, (mem.read(&a.buffer), mem.lend(&la), rows, cols, mem.write(&out)))
+                mem.send(launch)
             }
             Tensor { buffer: out, layout: Layout.contiguous(outShape) }
         }
@@ -330,9 +367,11 @@ implement<T: Numeric> Tensor<T> {
     /// nearest, and floats to integers truncate toward zero.
     public func cast<U: Numeric>(&self) -> Tensor<U> {
         let n = self.numel()
-        var buffer = alloc<U>(self.device(), n)
+        let buffer = alloc<U>(self.device(), n)
         if n > 0 {
-            check(castK<T, U>.on(self.device()).launchBlocking(n, (&self.buffer, self.layout, &mut buffer, n)))
+            var mem = Use.new()
+            let launch = castK<T, U>.on(self.device()).launch(n, (mem.read(&self.buffer), mem.lend(&self.layout), mem.write(&buffer), n))
+            mem.send(launch)
         }
         Tensor { buffer, layout: Layout.contiguous(self.layout.shape) }
     }
@@ -353,7 +392,9 @@ implement<T: Numeric> Tensor<T> {
         let n = ss.numel()
         if n > 0 {
             let dev = src.device()
-            check(writeK<U, T>.on(dev).launchBlocking(n, (&src.buffer, src.layout, &mut self.buffer, l, n)))
+            var mem = Use.new()
+            let launch = writeK<U, T>.on(dev).launch(n, (mem.read(&src.buffer), mem.lend(&src.layout), mem.write(&self.buffer), mem.lend(&l), n))
+            mem.send(launch)
         }
     }
 
@@ -430,9 +471,11 @@ implement<T: Numeric> Tensor<T> {
         let lb = other.layout.broadcastTo(&fullB)
         let dims = MatmulDims { batch: batch.numel(), m, k, n }
         let total = outShape.numel()
-        var buffer = alloc<T>(self.device(), total)
+        let buffer = alloc<T>(self.device(), total)
         if total > 0 {
-            check(matmulK<T>.on(self.device()).launchBlocking(total, (&self.buffer, la, &other.buffer, lb, &mut buffer, dims)))
+            var mem = Use.new()
+            let launch = matmulK<T>.on(self.device()).launch(total, (mem.read(&self.buffer), mem.lend(&la), mem.read(&other.buffer), mem.lend(&lb), mem.write(&buffer), dims))
+            mem.send(launch)
         }
         Tensor { buffer, layout: Layout.contiguous(outShape) }
     }

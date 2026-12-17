@@ -86,12 +86,27 @@ func checkCase(c: &Case) {
         &opts,
     )
     assertEq(y.shape(), &Shape.new(&[c.batch, c.seq, c.heads, c.dim]))
-    assertClose(&f64s(&y), &expected(c, &q[..], &k[..], &v[..])[..], 3e-6)
+    // Longer sums round more, and `sharpen` multiplies it.
+    let tol = if c.dim > 8 { 1e-5 } else { 3e-6 }
+    assertClose(&f64s(&y), &expected(c, &q[..], &k[..], &v[..])[..], tol)
 }
 
 @test
 func sdpaMatchesTheHost() {
-    let base = Case { batch: 2, seq: 5, heads: 4, kvHeads: 4, dim: 8, keyCap: 5, keyLen: 5, mask: Mask.Causal, cap: 0.0, sharpen: 1.0 }
+    // GPUs have one kernel for heads of 64, 128, 192 and 256 values, and
+    // another for the rest.
+    for dim in [8 as uint, 64, 128] {
+        sdpaCases(dim)
+    }
+    let wide = Case { batch: 1, seq: 3, heads: 4, kvHeads: 2, dim: 192, keyCap: 40, keyLen: 37, mask: Mask.Causal, cap: 0.0, sharpen: 3.0 }
+    checkCase(&wide)
+    checkCase(&Case { dim: 256, ..wide })
+    checkCase(&Case { dim: 96, ..wide })
+    checkCase(&Case { dim: 320, ..wide })
+}
+
+func sdpaCases(dim: uint) {
+    let base = Case { batch: 2, seq: 5, heads: 4, kvHeads: 4, dim, keyCap: 5, keyLen: 5, mask: Mask.Causal, cap: 0.0, sharpen: 1.0 }
     checkCase(&base)
     checkCase(&Case { mask: Mask.None, keyCap: 7, keyLen: 7, ..base })               // cross-attention
     checkCase(&Case { kvHeads: 2, ..base })                                        // grouped
@@ -122,6 +137,23 @@ func sdpaWithoutOverflow() {
     // Weights 1 and e^-1 on the last two keys.
     let e = (-1.0f64).exp()
     assertClose(&f64s(&y), &[(2.0 + 3.0 * e) / (1.0 + e), (20.0 + 30.0 * e) / (1.0 + e)], 1e-4)
+}
+
+@test
+func sdpaWithOnlyLowScores() {
+    // Every score near -1000, and fewer keys than a GPU has subgroups for.
+    var (q, k, v) = (vec[0.0f32; 64], vec[0.0f32; 192], vec[0.0f32; 192])
+    q[0] = 1000.0
+    for j in 0..3 {
+        k[j * 64] = -1.0 - 0.001 * j as float32
+        v[j * 64 + 63] = j as float32
+    }
+    let y = tensor.sdpa(
+        &tensor.fromSlice(&q[..], &[1, 1, 1, 64]), &tensor.fromSlice(&k[..], &[1, 3, 1, 64]),
+        &tensor.fromSlice(&v[..], &[1, 3, 1, 64]), &SdpaOptions.new().withScale(1.0),
+    )
+    let e = (-1.0f64).exp()
+    assertClose(&f64s(&y)[63..], &[(e + 2.0 * e * e) / (1.0 + e + e * e)], 1e-4)
 }
 
 @test

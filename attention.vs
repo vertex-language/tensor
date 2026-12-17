@@ -74,6 +74,19 @@ public struct SdpaDims {
     cap: float32
 }
 
+implement SdpaDims {
+    /// The keys query `s` sees: from the first up to the second.
+    @inline
+    func keys(&self, s: uint) -> (uint, uint) {
+        if !self.causal {
+            return (0, self.keyLen)
+        }
+        // The queries are the last `seq` of the keys.
+        let hi = self.keyLen - self.seq + s + 1
+        (if self.window > 0 && hi > self.window { hi - self.window } else { 0 }, hi)
+    }
+}
+
 /// Threads that share one query and head.
 const sdpaLanes: uint = 32
 /// Values of a head summed in one pass over the keys.
@@ -93,17 +106,8 @@ kernel func sdpaK<T: Float, K: Float>(q: &[T.Storage], k: &[K.Storage], v: &[K.S
     let lane = gpu.index() % sdpaLanes
     let row = gpu.index() / sdpaLanes
     let head = (row % d.heads) / (d.heads / d.kvHeads)
-    let s = (row / d.heads) % d.seq
+    let (lo, hi) = d.keys((row / d.heads) % d.seq)
     let batch = row / (d.heads * d.seq)
-    var lo: uint = 0
-    var hi = d.keyLen
-    if d.causal {
-        // The queries are the last `seq` of the keys.
-        hi = d.keyLen - d.seq + s + 1
-        if d.window > 0 && hi > d.window {
-            lo = hi - d.window
-        }
-    }
     var start: uint = 0
     while start < d.dim {
         let count = if d.dim - start < sdpaBlock { d.dim - start } else { sdpaBlock }
@@ -209,9 +213,16 @@ public func sdpa<T: Float, K: Float>(q: &Tensor<T>, k: &Tensor<K>, v: &Tensor<K>
     let scale = opts.scale.unwrapOr(1.0 / (dim as float32).sqrt())
     let rows = sq.dims[0] * seq * heads
     let dims = SdpaDims { seq, heads, kvHeads, dim, keyCap, keyLen, causal, window, scale, cap: opts.logitCap.unwrapOr(0.0) }
-    var buffer = alloc<T>(q.device(), sq.numel())
+    let buffer = alloc<T>(q.device(), sq.numel())
     if sq.numel() > 0 {
-        check(sdpaK<T, K>.on(q.device()).launchBlocking(rows * sdpaLanes, (flat(q), flat(k), flat(v), &mut buffer, dims)))
+        let dev = q.device()
+        var mem = Use.new()
+        let (pq, pk, pv, po) = (mem.read(flat(q)), mem.read(flat(k)), mem.read(flat(v)), mem.write(&buffer))
+        if dev.backend() == gpu.Backend.Cpu || !sdpaShares(dim, dev.limits().subgroupSize) {
+            mem.send(sdpaK<T, K>.on(dev).launch(rows * sdpaLanes, (pq, pk, pv, po, dims)))
+        } else {
+            mem.send(sdpaSharedK<T, K>.on(dev).launch(rows * sdpaThreads, (pq, pk, pv, po, dims)))
+        }
     }
     Tensor { buffer, layout: Layout.contiguous(sq) }
 }
@@ -229,33 +240,34 @@ public enum RopePairing {
 /// `ropeK`'s sizes.
 @derive(Copy, Clone)
 public struct RopeDims {
-    n: uint
-    seq: uint
-    heads: uint
-    dim: uint
-    pairs: uint
+    n: uint32
+    seq: uint32
+    heads: uint32
+    dim: uint32
+    pairs: uint32
     interleaved: bool
 }
 
 @groupSize(256)
 kernel func ropeK<T: Float>(x: &[T.Storage], table: &[float32], out: &mut [T.Storage], d: RopeDims) {
-    let i = gpu.index()
+    // Thread numbers have 32 bits, and dividing 64 is several times slower.
+    let i = gpu.index() as uint32
     if i < d.n {
         let c = i % d.dim
-        let a = T.load32(x[i])
+        let a = T.load32(x[i as uint])
         if c >= 2 * d.pairs {
-            out[i] = T.store32(a)
+            out[i as uint] = T.store32(a)
         } else {
             let pair = if d.interleaved { c / 2 } else { c % d.pairs }
             let second = if d.interleaved { c % 2 == 1 } else { c >= d.pairs }
             let apart = if d.interleaved { 1 } else { d.pairs }
             let s = (i / (d.dim * d.heads)) % d.seq
-            let at = (s * d.pairs + pair) * 2
+            let at = (s as uint * d.pairs as uint + pair as uint) * 2
             let (cos, sin) = (table[at], table[at + 1])
-            out[i] = T.store32(if second {
-                a * cos + T.load32(x[i - apart]) * sin
+            out[i as uint] = T.store32(if second {
+                a * cos + T.load32(x[(i - apart) as uint]) * sin
             } else {
-                a * cos - T.load32(x[i + apart]) * sin
+                a * cos - T.load32(x[(i + apart) as uint]) * sin
             })
         }
     }
@@ -275,12 +287,14 @@ public func rope<T: Float>(x: &Tensor<T>, table: &Tensor<float32>, pairing: Rope
     }
     let n = sx.numel()
     let dims = RopeDims {
-        n, seq: sx.dims[1], heads: sx.dims[2], dim: sx.dims[3], pairs: st.dims[1],
+        n: n as uint32, seq: sx.dims[1] as uint32, heads: sx.dims[2] as uint32, dim: sx.dims[3] as uint32, pairs: st.dims[1] as uint32,
         interleaved: pairing == RopePairing.Interleaved,
     }
-    var buffer = alloc<T>(x.device(), n)
+    let buffer = alloc<T>(x.device(), n)
     if n > 0 {
-        check(ropeK<T>.on(x.device()).launchBlocking(n, (flat(x), flat(table), &mut buffer, dims)))
+        var mem = Use.new()
+        let launch = ropeK<T>.on(x.device()).launch(n, (mem.read(flat(x)), mem.read(flat(table)), mem.write(&buffer), dims))
+        mem.send(launch)
     }
     Tensor { buffer, layout: Layout.contiguous(sx) }
 }

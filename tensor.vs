@@ -18,13 +18,14 @@ package tensor
 
 import "gpu"
 import { sizeOf } from "mem"
-import { OnceLock } from "sync"
+import { Arc, OnceLock } from "sync"
 import { Result as CoreResult } from "result"
 import { Debug, Display, Formatter, Result as FmtResult } from "fmt"
 
 /// An n-dimensional array that owns its device memory.
 public struct Tensor<T: Element> {
-    buffer: gpu.Buffer<T.Storage>
+    // Shared only with the launches in flight that use it (`launch.vs`).
+    buffer: Arc<Memory<T.Storage>>
     layout: Layout
 }
 
@@ -67,23 +68,16 @@ public func defaultDevice() -> &static gpu.Device {
     })
 }
 
-/// Panics on a device error, since operators can't return `Result`.
-func check(r: gpu.Result<()>) {
-    if let Err(e) = r {
-        panic("tensor: device error: {:?}", e)
-    }
-}
-
 /// Zeroed device memory for `n` elements.
-func tryAlloc<T: Element>(dev: &gpu.Device, n: uint) -> gpu.Result<gpu.Buffer<T.Storage>> {
+func tryAlloc<T: Element>(dev: &gpu.Device, n: uint) -> gpu.Result<Arc<Memory<T.Storage>>> {
     // An empty buffer still needs a valid handle.
-    dev.zeros<T.Storage>(if n == 0 { 1 } else { n })
+    Ok(Arc.new(Memory.of(dev.zeros<T.Storage>(if n == 0 { 1 } else { n })?)))
 }
 
-/// `tryAlloc`, or a panic, for operators.
-func alloc<T: Element>(dev: &gpu.Device, n: uint) -> gpu.Buffer<T.Storage> {
-    match tryAlloc<T>(dev, n) {
-        Ok(b) => b
+/// Memory for an operator's `n` results, holding anything, or a panic.
+func alloc<T: Element>(dev: &gpu.Device, n: uint) -> Arc<Memory<T.Storage>> {
+    match Memory<T.Storage>.forResult(dev, if n == 0 { 1 } else { n }) {
+        Ok(b) => Arc.new(b)
         Err(e) => panic("tensor: can't allocate {} elements on {}: {:?}", n, dev.name(), e)
     }
 }
@@ -125,7 +119,7 @@ implement<a> On<a> {
             return Tensor { buffer: alloc<T>(self.dev, 0), layout: Layout.contiguous(shape) }
         }
         match self.dev.upload(&host[..]) {
-            Ok(buffer) => Tensor { buffer, layout: Layout.contiguous(shape) }
+            Ok(buffer) => Tensor { buffer: Arc.new(Memory.of(buffer)), layout: Layout.contiguous(shape) }
             Err(e) => panic("tensor: can't upload {} elements to {}: {:?}", host.len(), self.dev.name(), e)
         }
     }
@@ -141,7 +135,7 @@ implement<a> On<a> {
         if data.len() != n {
             return Err(Error.Shape(format("{} values don't fill shape {} ({} elements)", data.len(), shape, n)))
         }
-        let buffer = if n == 0 { tryAlloc<T>(self.dev, 0)? } else { self.dev.upload(data)? }
+        let buffer = if n == 0 { tryAlloc<T>(self.dev, 0)? } else { Arc.new(Memory.of(self.dev.upload(data)?)) }
         Ok(Tensor { buffer, layout: Layout.contiguous(shape) })
     }
 
@@ -157,9 +151,11 @@ implement<a> On<a> {
     public func full<T: Element>(self, shape: &[uint], v: T) -> Tensor<T> {
         let shape = Shape.new(shape)
         let n = shape.numel()
-        var buffer = alloc<T>(self.dev, n)
+        let buffer = alloc<T>(self.dev, n)
         if n > 0 {
-            check(fillK<T>.on(self.dev).launchBlocking(n, (v.toStorage(), &mut buffer, n)))
+            var mem = Use.new()
+            let launch = fillK<T>.on(self.dev).launch(n, (v.toStorage(), mem.write(&buffer), n))
+            mem.send(launch)
         }
         Tensor { buffer, layout: Layout.contiguous(shape) }
     }
@@ -254,13 +250,15 @@ implement<T: Element> Tensor<T> {
         if buffer.len() != n {
             return Err(Error.Shape(format("a buffer of {} elements doesn't fill shape {} ({} elements)", buffer.len(), shape, n)))
         }
-        let buffer = if n == 0 { tryAlloc<T>(buffer.device(), 0)? } else { buffer }
+        let buffer = if n == 0 { tryAlloc<T>(buffer.device(), 0)? } else { Arc.new(Memory.of(buffer)) }
         Ok(Tensor { buffer, layout: Layout.contiguous(shape) })
     }
 
     /// The device memory, for a kernel of your own. Read it through
-    /// `layout()`. An empty tensor's buffer still holds one element.
+    /// `layout()`. An empty tensor's buffer still holds one element. Waits for
+    /// the kernels launched so far, and panics if one failed.
     public func buffer(&self) -> &gpu.Buffer<T.Storage> {
+        finish()
         &self.buffer
     }
 
@@ -301,9 +299,11 @@ implement<T: Element> Tensor<T> {
     /// A contiguous copy, on the same device.
     func copied(&self) -> Tensor<T> {
         let n = self.numel()
-        var buffer = alloc<T>(self.device(), n)
+        let buffer = alloc<T>(self.device(), n)
         if n > 0 {
-            check(copyK<T>.on(self.device()).launchBlocking(n, (&self.buffer, self.layout, &mut buffer, n)))
+            var mem = Use.new()
+            let launch = copyK<T>.on(self.device()).launch(n, (mem.read(&self.buffer), mem.lend(&self.layout), mem.write(&buffer), n))
+            mem.send(launch)
         }
         Tensor { buffer, layout: Layout.contiguous(self.layout.shape) }
     }
@@ -325,16 +325,19 @@ implement<T: Element> Tensor<T> {
         let shape = Shape.new(shape)
         let l = self.layout.broadcastTo(&shape)
         let n = shape.numel()
-        var buffer = alloc<T>(self.device(), n)
+        let buffer = alloc<T>(self.device(), n)
         if n > 0 {
-            check(copyK<T>.on(self.device()).launchBlocking(n, (&self.buffer, l, &mut buffer, n)))
+            var mem = Use.new()
+            let launch = copyK<T>.on(self.device()).launch(n, (mem.read(&self.buffer), mem.lend(&l), mem.write(&buffer), n))
+            mem.send(launch)
         }
         Tensor { buffer, layout: Layout.contiguous(shape) }
     }
 
     /// The rows `ids` names, along the first axis: `[rows, ...rest]` taken by
     /// ids of shape `s` is `[...s, ...rest]`. How an embedding looks up tokens.
-    /// Panics if an id is past the last row.
+    /// An id past the last row panics in the kernel, which is reported as
+    /// `finishBlocking` says.
     public func take(&self, ids: &Tensor<uint32>) -> Tensor<T> {
         sameDevice(self, ids)
         let (sa, si) = (self.layout.shape, ids.layout.shape)
@@ -355,9 +358,11 @@ implement<T: Element> Tensor<T> {
         if n > 0 && sa.dims[0] == 0 {
             panic("tensor: take from shape {}, which has no rows", sa)
         }
-        var buffer = alloc<T>(self.device(), n)
+        let buffer = alloc<T>(self.device(), n)
         if n > 0 {
-            check(takeK<T>.on(self.device()).launchBlocking(n, (&self.buffer, self.layout, &ids.buffer, ids.layout, &mut buffer, width, n)))
+            var mem = Use.new()
+            let launch = takeK<T>.on(self.device()).launch(n, (mem.read(&self.buffer), mem.lend(&self.layout), mem.read(&ids.buffer), mem.lend(&ids.layout), mem.write(&buffer), width, n))
+            mem.send(launch)
         }
         Tensor { buffer, layout: Layout.contiguous(shape) }
     }
@@ -365,9 +370,11 @@ implement<T: Element> Tensor<T> {
     /// The elements in row-major order. Waits for the device.
     public func toVecBlocking(&self) -> Result<Vec<T>> {
         let raw = if self.layout.contiguous && self.layout.offset == 0 && self.buffer.len() == self.numel() {
+            finishBlocking()?
             self.buffer.downloadBlocking()?
         } else {
             let c = self.copied()
+            finishBlocking()?
             c.buffer.downloadBlocking()?
         }
         var out: Vec<T> = Vec.withCapacity(self.numel())
