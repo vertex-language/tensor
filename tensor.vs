@@ -262,6 +262,13 @@ implement<T: Element> Tensor<T> {
         &self.buffer
     }
 
+    /// Overwrites an exclusively-owned contiguous tensor's device memory in-place
+    /// on the default stream (used for updating CUDA Graph indirect state).
+    public func overwrite(&mut self, data: &[T.Storage]) -> gpu.Result<()> {
+        let buf = unsafe { &mut *(&***(&self.buffer) as *const gpu.Buffer<T.Storage> as *mut gpu.Buffer<T.Storage>) }
+        buf.upload(data)
+    }
+
     public func shape(&self) -> &Shape {
         &self.layout.shape
     }

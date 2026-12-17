@@ -132,14 +132,19 @@ public func binary<T: Element, Op: BinaryOp<T>>(a: &Tensor<T>, b: &Tensor<T>) ->
         Some(s) => s
         None => panic("tensor: shapes {} and {} don't broadcast", a.layout.shape, b.layout.shape)
     }
-    let la = a.layout.broadcastTo(&shape)
-    let lb = b.layout.broadcastTo(&shape)
     let n = shape.numel()
     let buffer = alloc<T>(a.device(), n)
     if n > 0 {
         var mem = Use.new()
-        let launch = binaryK<T, Op>.on(a.device()).launch(n, (mem.read(&a.buffer), mem.lend(&la), mem.read(&b.buffer), mem.lend(&lb), mem.write(&buffer), n))
-        mem.send(launch)
+        if a.layout.contiguous && a.layout.offset == 0 && b.layout.contiguous && b.layout.offset == 0 && a.layout.shape == b.layout.shape {
+            let launch = binaryContigK<T, Op>.on(a.device()).launch(n, (mem.read(&a.buffer), mem.read(&b.buffer), mem.write(&buffer), n))
+            mem.send(launch)
+        } else {
+            let la = a.layout.broadcastTo(&shape)
+            let lb = b.layout.broadcastTo(&shape)
+            let launch = binaryK<T, Op>.on(a.device()).launch(n, (mem.read(&a.buffer), mem.lend(&la), mem.read(&b.buffer), mem.lend(&lb), mem.write(&buffer), n))
+            mem.send(launch)
+        }
     }
     Tensor { buffer, layout: Layout.contiguous(shape) }
 }
@@ -184,8 +189,13 @@ public func unary<T: Element, Op: UnaryOp<T>>(a: &Tensor<T>) -> Tensor<T> {
     let buffer = alloc<T>(a.device(), n)
     if n > 0 {
         var mem = Use.new()
-        let launch = unaryK<T, Op>.on(a.device()).launch(n, (mem.read(&a.buffer), mem.lend(&a.layout), mem.write(&buffer), n))
-        mem.send(launch)
+        if a.layout.contiguous && a.layout.offset == 0 {
+            let launch = unaryContigK<T, Op>.on(a.device()).launch(n, (mem.read(&a.buffer), mem.write(&buffer), n))
+            mem.send(launch)
+        } else {
+            let launch = unaryK<T, Op>.on(a.device()).launch(n, (mem.read(&a.buffer), mem.lend(&a.layout), mem.write(&buffer), n))
+            mem.send(launch)
+        }
     }
     Tensor { buffer, layout: Layout.contiguous(a.layout.shape) }
 }
@@ -214,6 +224,20 @@ public func linear<T: Float, W: Float>(x: &Tensor<T>, w: &Tensor<W>) -> Tensor<T
         let (px, pw, po) = (mem.read(flat(x)), mem.read(flat(w)), mem.write(&buffer))
         if dev.backend() == gpu.Backend.Cpu {
             mem.send(linearK<T, W>.on(dev).launch(n, (px, pw, po, inputs, outputs, n)))
+        } else if dev.backend() == gpu.Backend.Cuda {
+            if rows >= 8 && T.DTYPE == DType.Bfloat16 && W.DTYPE == DType.Bfloat16 {
+                let grid = gpu.Grid.groups((outputs.divCeil(64), rows.divCeil(64)), 128)
+                mem.send(linearTilesBf16CudaK<T, W>.on(dev).launch(grid, (px, pw, po, rows, inputs, outputs)))
+            } else if rows >= 8 && T.DTYPE == DType.Float16 && W.DTYPE == DType.Float16 {
+                let grid = gpu.Grid.groups((outputs.divCeil(64), rows.divCeil(64)), 128)
+                mem.send(linearTilesF16CudaK<T, W>.on(dev).launch(grid, (px, pw, po, rows, inputs, outputs)))
+            } else if rows >= 8 {
+                let grid = gpu.Grid.groups((outputs.divCeil(128), rows.divCeil(64)), 256)
+                mem.send(linearTilesF32CudaK<T, W>.on(dev).launch(grid, (px, pw, po, rows, inputs, outputs)))
+            } else {
+                let grid = gpu.Grid.groups((outputs.divCeil(4), rows), 64)
+                mem.send(linearGemvCudaK<T, W>.on(dev).launch(grid, (px, pw, po, inputs, outputs)))
+            }
         } else if dev.backend() == gpu.Backend.Metal && rows >= tileRows {
             let tiles = rows.divCeil(32) * outputs.divCeil(64)
             mem.send(linearTilesK<T, W>.on(dev).launch(tiles * 128, (px, pw, po, rows, inputs, outputs)))
@@ -246,6 +270,129 @@ public func rmsNorm<T: Float, W: Float>(x: &Tensor<T>, w: &Tensor<W>, eps: float
         }
     }
     Tensor { buffer, layout: Layout.contiguous(sx) }
+}
+
+/// Fused residual add + RMSNorm: returns `(x + delta, rmsNorm(x + delta, w, eps))` in one kernel.
+public func addRmsNorm<T: Float, W: Float>(x: &Tensor<T>, delta: &Tensor<T>, w: &Tensor<W>, eps: float32) -> (Tensor<T>, Tensor<T>) {
+    sameDevice(x, delta)
+    sameDevice(x, w)
+    let (sx, sd, sw) = (x.layout.shape, delta.layout.shape, w.layout.shape)
+    if sx != sd || sx.rank == 0 || sw.rank != 1 || sx.dims[sx.rank - 1] != sw.dims[0] {
+        panic("tensor: addRmsNorm needs matching [..., dim] inputs and [dim] weight, got {}, {}, {}", sx, sd, sw)
+    }
+    let dev = x.device()
+    if dev.backend() == gpu.Backend.Cpu || !x.layout.contiguous || x.layout.offset != 0 || !delta.layout.contiguous || delta.layout.offset != 0 {
+        let sum = x + delta
+        let norm = rmsNorm(&sum, w, eps)
+        return (sum, norm)
+    }
+    let (n, dim) = (sx.numel(), sw.dims[0])
+    let sumBuf = alloc<T>(dev, n)
+    let normBuf = alloc<T>(dev, n)
+    if n > 0 {
+        let rows = n / dim
+        var mem = Use.new()
+        let (px, pd, pw) = (mem.read(flat(x)), mem.read(flat(delta)), mem.read(flat(w)))
+        let (ps, pn) = (mem.write(&sumBuf), mem.write(&normBuf))
+        mem.send(addRmsNormSharedK<T, W>.on(dev).launch(rows * shareThreads, (px, pd, pw, ps, pn, eps, dim)))
+    }
+    (Tensor { buffer: sumBuf, layout: Layout.contiguous(sx) }, Tensor { buffer: normBuf, layout: Layout.contiguous(sx) })
+}
+
+/// Single-token embedding lookup + cast: row `id` of `w [vocab, dim]` -> `[1, 1, dim]` of `T`.
+public func embedOne<T: Float, W: Float>(w: &Tensor<W>, id: uint32) -> Tensor<T> {
+    let sw = w.layout.shape
+    if sw.rank != 2 {
+        panic("tensor: embedOne needs [vocab, dim], got {}", sw)
+    }
+    let (vocab, dim) = (sw.dims[0], sw.dims[1])
+    if (id as uint) >= vocab {
+        panic("tensor: embedOne id {} out of bounds for vocab {}", id, vocab)
+    }
+    let dev = w.device()
+    let outShape = Shape.new(&[1, 1, dim])
+    let buffer = alloc<T>(dev, dim)
+    if dim > 0 {
+        var mem = Use.new()
+        let (pw, po) = (mem.read(flat(w)), mem.write(&buffer))
+        mem.send(embedOneK<T, W>.on(dev).launch(dim, (pw, po, id, dim)))
+    }
+    Tensor { buffer, layout: Layout.contiguous(outShape) }
+}
+
+/// Graph-capturable single-token embedding lookup reading `id = state[0]` on GPU.
+public func embedOneIndirect<T: Float, W: Float>(w: &Tensor<W>, state: &Tensor<uint32>) -> Tensor<T> {
+    sameDevice(w, state)
+    let sw = w.layout.shape
+    if sw.rank != 2 {
+        panic("tensor: embedOneIndirect needs [vocab, dim], got {}", sw)
+    }
+    let dim = sw.dims[1]
+    let dev = w.device()
+    let outShape = Shape.new(&[1, 1, dim])
+    let buffer = alloc<T>(dev, dim)
+    if dim > 0 {
+        var mem = Use.new()
+        let (pw, ps, po) = (mem.read(flat(w)), mem.read(flat(state)), mem.write(&buffer))
+        mem.send(embedOneIndirectK<T, W>.on(dev).launch(dim, (pw, ps, po, dim)))
+    }
+    Tensor { buffer, layout: Layout.contiguous(outShape) }
+}
+
+/// Fused SwiGLU over concatenated `[..., 2 * hidden]` tensor -> `[..., hidden]`.
+public func swigluSplit<T: Float>(gateUp: &Tensor<T>) -> Tensor<T> {
+    let s = gateUp.layout.shape
+    if s.rank == 0 || s.dims[s.rank - 1] % 2 != 0 {
+        panic("tensor: swigluSplit needs even last dim, got {}", s)
+    }
+    let hidden = s.dims[s.rank - 1] / 2
+    var outShape = s
+    outShape.dims[s.rank - 1] = hidden
+    let n = outShape.numel()
+    let dev = gateUp.device()
+    let buffer = alloc<T>(dev, n)
+    if n > 0 {
+        var mem = Use.new()
+        mem.send(swigluSplitK<T>.on(dev).launch(n, (mem.read(flat(gateUp)), mem.write(&buffer), hidden, n)))
+    }
+    Tensor { buffer, layout: Layout.contiguous(outShape) }
+}
+
+/// Fused GeGLU (tanh approx) over concatenated `[..., 2 * hidden]` tensor -> `[..., hidden]`.
+public func gegluSplit<T: Float>(gateUp: &Tensor<T>) -> Tensor<T> {
+    let s = gateUp.layout.shape
+    if s.rank == 0 || s.dims[s.rank - 1] % 2 != 0 {
+        panic("tensor: gegluSplit needs even last dim, got {}", s)
+    }
+    let hidden = s.dims[s.rank - 1] / 2
+    var outShape = s
+    outShape.dims[s.rank - 1] = hidden
+    let n = outShape.numel()
+    let dev = gateUp.device()
+    let buffer = alloc<T>(dev, n)
+    if n > 0 {
+        var mem = Use.new()
+        mem.send(gegluSplitK<T>.on(dev).launch(n, (mem.read(flat(gateUp)), mem.write(&buffer), hidden, n)))
+    }
+    Tensor { buffer, layout: Layout.contiguous(outShape) }
+}
+
+/// GPU argmax over a contiguous flat tensor, returning a `[1]` `uint32` tensor.
+public func argmaxFlat<T: Float>(x: &Tensor<T>) -> Tensor<uint32> {
+    let n = x.numel()
+    if n == 0 {
+        panic("tensor: argmaxFlat on empty tensor")
+    }
+    let dev = x.device()
+    let out = alloc<uint32>(dev, 1)
+    let blocks: uint = (n.divCeil(256)).min(64).max(1)
+    let partVal = alloc<float32>(dev, blocks)
+    let partIdx = alloc<uint32>(dev, blocks)
+    var mem1 = Use.new()
+    mem1.send(argmaxPartK<T>.on(dev).launch(gpu.Grid.groups(blocks, 256), (mem1.read(flat(x)), mem1.write(&partVal), mem1.write(&partIdx), n, blocks)))
+    var mem2 = Use.new()
+    mem2.send(argmaxMergeK.on(dev).launch(gpu.Grid.groups(1, 64), (mem2.read(&partVal), mem2.read(&partIdx), mem2.write(&out), blocks)))
+    Tensor { buffer: out, layout: Layout.contiguous(Shape.new(&[1])) }
 }
 
 /// `a`'s memory, for the kernels that index it directly instead of through a

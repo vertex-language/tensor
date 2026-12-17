@@ -216,11 +216,32 @@ public func sdpa<T: Float, K: Float>(q: &Tensor<T>, k: &Tensor<K>, v: &Tensor<K>
     let buffer = alloc<T>(q.device(), sq.numel())
     if sq.numel() > 0 {
         let dev = q.device()
-        var mem = Use.new()
-        let (pq, pk, pv, po) = (mem.read(flat(q)), mem.read(flat(k)), mem.read(flat(v)), mem.write(&buffer))
         if dev.backend() == gpu.Backend.Cpu || !sdpaShares(dim, dev.limits().subgroupSize) {
+            var mem = Use.new()
+            let (pq, pk, pv, po) = (mem.read(flat(q)), mem.read(flat(k)), mem.read(flat(v)), mem.write(&buffer))
             mem.send(sdpaK<T, K>.on(dev).launch(rows * sdpaLanes, (pq, pk, pv, po, dims)))
+        } else if dev.backend() == gpu.Backend.Cuda && seq == 1 && keyLen >= 512 {
+            let splits: uint = if keyLen >= 2048 { 16 } else { 8 }
+            let partOut = alloc<float32>(dev, rows * splits * dim)
+            let partTop = alloc<float32>(dev, rows * splits)
+            let partTotal = alloc<float32>(dev, rows * splits)
+            var mem1 = Use.new()
+            let (pq, pk, pv) = (mem1.read(flat(q)), mem1.read(flat(k)), mem1.read(flat(v)))
+            let (ppo, ppt, ppn) = (mem1.write(&partOut), mem1.write(&partTop), mem1.write(&partTotal))
+            let grid1 = gpu.Grid.groups((rows, splits), 128)
+            mem1.send(sdpaSplitCudaK<T, K>.on(dev).launch(grid1, (pq, pk, pv, ppo, ppt, ppn, dims, splits)))
+            var mem2 = Use.new()
+            let (rpo, rpt, rpn, po) = (mem2.read(&partOut), mem2.read(&partTop), mem2.read(&partTotal), mem2.write(&buffer))
+            let grid2 = gpu.Grid.groups(rows, 128)
+            mem2.send(sdpaCombineCudaK<T>.on(dev).launch(grid2, (rpo, rpt, rpn, po, dim, splits)))
+        } else if dev.backend() == gpu.Backend.Cuda && seq >= 16 && (dim == 64 || dim == 128) {
+            var mem = Use.new()
+            let (pq, pk, pv, po) = (mem.read(flat(q)), mem.read(flat(k)), mem.read(flat(v)), mem.write(&buffer))
+            let grid = gpu.Grid.groups((seq.divCeil(8), sq.dims[0] * heads), 256)
+            mem.send(sdpaPrefillCudaK<T, K>.on(dev).launch(grid, (pq, pk, pv, po, dims)))
         } else {
+            var mem = Use.new()
+            let (pq, pk, pv, po) = (mem.read(flat(q)), mem.read(flat(k)), mem.read(flat(v)), mem.write(&buffer))
             mem.send(sdpaSharedK<T, K>.on(dev).launch(rows * sdpaThreads, (pq, pk, pv, po, dims)))
         }
     }
@@ -245,6 +266,7 @@ public struct RopeDims {
     heads: uint32
     dim: uint32
     pairs: uint32
+    start: uint32
     interleaved: bool
 }
 
@@ -262,7 +284,7 @@ kernel func ropeK<T: Float>(x: &[T.Storage], table: &[float32], out: &mut [T.Sto
             let second = if d.interleaved { c % 2 == 1 } else { c >= d.pairs }
             let apart = if d.interleaved { 1 } else { d.pairs }
             let s = (i / (d.dim * d.heads)) % d.seq
-            let at = (s as uint * d.pairs as uint + pair as uint) * 2
+            let at = ((d.start + s) as uint * d.pairs as uint + pair as uint) * 2
             let (cos, sin) = (table[at], table[at + 1])
             out[i as uint] = T.store32(if second {
                 a * cos + T.load32(x[(i - apart) as uint]) * sin
@@ -280,15 +302,21 @@ kernel func ropeK<T: Float>(x: &[T.Storage], table: &[float32], out: &mut [T.Sto
 /// cosine and sine of each angle. Values past `2 * pairs` stay as they are,
 /// for models that rotate only part of each head.
 public func rope<T: Float>(x: &Tensor<T>, table: &Tensor<float32>, pairing: RopePairing) -> Tensor<T> {
+    ropeAt(x, table, 0, pairing)
+}
+
+/// Like `rope`, indexing a precomputed `[capacity, pairs, 2]` table starting at
+/// position `start`.
+public func ropeAt<T: Float>(x: &Tensor<T>, table: &Tensor<float32>, start: uint, pairing: RopePairing) -> Tensor<T> {
     sameDevice(x, table)
     let (sx, st) = (x.layout.shape, table.layout.shape)
-    if sx.rank != 4 || st.rank != 3 || st.dims[0] != sx.dims[1] || st.dims[2] != 2 || 2 * st.dims[1] > sx.dims[3] {
-        panic("tensor: rope needs x [batch, seq, heads, headDim] and a table [seq, pairs, 2], and got {} and {}", sx, st)
+    if sx.rank != 4 || st.rank != 3 || start + sx.dims[1] > st.dims[0] || st.dims[2] != 2 || 2 * st.dims[1] > sx.dims[3] {
+        panic("tensor: ropeAt needs x [batch, seq, heads, headDim] and table [>=start+seq, pairs, 2], got {} and {} (start={})", sx, st, start)
     }
     let n = sx.numel()
     let dims = RopeDims {
         n: n as uint32, seq: sx.dims[1] as uint32, heads: sx.dims[2] as uint32, dim: sx.dims[3] as uint32, pairs: st.dims[1] as uint32,
-        interleaved: pairing == RopePairing.Interleaved,
+        start: start as uint32, interleaved: pairing == RopePairing.Interleaved,
     }
     let buffer = alloc<T>(x.device(), n)
     if n > 0 {
@@ -297,4 +325,158 @@ public func rope<T: Float>(x: &Tensor<T>, table: &Tensor<float32>, pairing: Rope
         mem.send(launch)
     }
     Tensor { buffer, layout: Layout.contiguous(sx) }
+}
+
+/// Fused Q/K RMSNorm + RoPE + KV-cache write directly from a concatenated
+/// `qkv [batch, seq, (heads + 2*kvHeads) * headDim]` tensor. Returns rotated `q`
+/// of shape `[batch, seq, heads, headDim]`.
+public func qkvPostRopeCache<T: Float, K: Float>(
+    qkv: &Tensor<T>,
+    qNormW: Option<&Tensor<float32>>,
+    kNormW: Option<&Tensor<float32>>,
+    normEps: float32,
+    ropeTable: &Tensor<float32>,
+    ropeStart: uint,
+    pairing: RopePairing,
+    heads: uint,
+    kvHeads: uint,
+    headDim: uint,
+    kCache: &mut Tensor<K>,
+    vCache: &mut Tensor<K>,
+    cachePos: uint,
+) -> Tensor<T> {
+    sameDevice(qkv, ropeTable)
+    sameDevice(qkv, kCache)
+    sameDevice(qkv, vCache)
+    let sq = qkv.layout.shape
+    let (batch, seq) = (sq.dims[0], sq.dims[1])
+    let keyCap = kCache.layout.shape.dims[1]
+    let pairs = ropeTable.layout.shape.dims[1]
+    let qShape = Shape.new(&[batch, seq, heads, headDim])
+    let qBuf = alloc<T>(qkv.device(), qShape.numel())
+    if qShape.numel() > 0 {
+        let dev = qkv.device()
+        let qw = qNormW.unwrapOr(ropeTable)
+        let kw = kNormW.unwrapOr(ropeTable)
+        let dims = QkvFuseDims {
+            seq: seq as uint32,
+            heads: heads as uint32,
+            kvHeads: kvHeads as uint32,
+            headDim: headDim as uint32,
+            pairs: pairs as uint32,
+            keyCap: keyCap as uint32,
+            cachePos: cachePos as uint32,
+            ropeStart: ropeStart as uint32,
+            eps: normEps,
+            hasQNorm: qNormW.isSome(),
+            hasKNorm: kNormW.isSome(),
+            interleaved: pairing == RopePairing.Interleaved,
+        }
+        var mem = Use.new()
+        let grid = gpu.Grid.groups((heads + 2 * kvHeads, batch * seq), 64)
+        mem.send(qkvPostRopeCacheK<T, K>.on(dev).launch(grid, (
+            mem.read(flat(qkv)),
+            mem.read(flat(qw)),
+            mem.read(flat(kw)),
+            mem.read(flat(ropeTable)),
+            mem.write(&qBuf),
+            mem.write(flat(kCache)),
+            mem.write(flat(vCache)),
+            dims,
+        )))
+    }
+    Tensor { buffer: qBuf, layout: Layout.contiguous(qShape) }
+}
+
+/// Graph-capturable fused Q/K RMSNorm + RoPE + KV-cache write reading `pos = state[1]`.
+public func qkvPostRopeCacheIndirect<T: Float, K: Float>(
+    qkv: &Tensor<T>,
+    qNormW: Option<&Tensor<float32>>,
+    kNormW: Option<&Tensor<float32>>,
+    normEps: float32,
+    ropeTable: &Tensor<float32>,
+    state: &Tensor<uint32>,
+    pairing: RopePairing,
+    heads: uint,
+    kvHeads: uint,
+    headDim: uint,
+    kCache: &mut Tensor<K>,
+    vCache: &mut Tensor<K>,
+) -> Tensor<T> {
+    sameDevice(qkv, ropeTable)
+    sameDevice(qkv, state)
+    sameDevice(qkv, kCache)
+    sameDevice(qkv, vCache)
+    let keyCap = kCache.layout.shape.dims[1]
+    let pairs = ropeTable.layout.shape.dims[1]
+    let qShape = Shape.new(&[1, 1, heads, headDim])
+    let qBuf = alloc<T>(qkv.device(), qShape.numel())
+    if qShape.numel() > 0 {
+        let dev = qkv.device()
+        let qw = qNormW.unwrapOr(ropeTable)
+        let kw = kNormW.unwrapOr(ropeTable)
+        let dims = QkvFuseDims {
+            seq: 1,
+            heads: heads as uint32,
+            kvHeads: kvHeads as uint32,
+            headDim: headDim as uint32,
+            pairs: pairs as uint32,
+            keyCap: keyCap as uint32,
+            cachePos: 0,
+            ropeStart: 0,
+            eps: normEps,
+            hasQNorm: qNormW.isSome(),
+            hasKNorm: kNormW.isSome(),
+            interleaved: pairing == RopePairing.Interleaved,
+        }
+        var mem = Use.new()
+        let grid = gpu.Grid.groups(heads + 2 * kvHeads, 64)
+        mem.send(qkvPostRopeCacheIndirectK<T, K>.on(dev).launch(grid, (
+            mem.read(flat(qkv)),
+            mem.read(flat(qw)),
+            mem.read(flat(kw)),
+            mem.read(flat(ropeTable)),
+            mem.read(flat(state)),
+            mem.write(&qBuf),
+            mem.write(flat(kCache)),
+            mem.write(flat(vCache)),
+            dims,
+        )))
+    }
+    Tensor { buffer: qBuf, layout: Layout.contiguous(qShape) }
+}
+
+/// Graph-capturable Split-K FlashDecoding (`seq == 1`, `batch == 1`) reading `kvLen = state[2]`.
+/// Returns `None` if head dim isn't supported by the Split-K kernel.
+public func sdpaDecodeIndirect<T: Float, K: Float>(
+    q: &Tensor<T>, k: &Tensor<K>, v: &Tensor<K>, state: &Tensor<uint32>, opts: &SdpaOptions,
+) -> Option<Tensor<T>> {
+    let dev = q.device()
+    let (sq, sk) = (q.layout.shape, k.layout.shape)
+    let (heads, dim) = (sq.dims[2], sq.dims[3])
+    if dev.backend() != gpu.Backend.Cuda || sq.dims[0] != 1 || sq.dims[1] != 1 || !sdpaShares(dim, dev.limits().subgroupSize) {
+        return None
+    }
+    let (keyCap, kvHeads) = (sk.dims[1], sk.dims[2])
+    let (causal, window) = match opts.mask {
+        Mask.None => (false, 0 as uint)
+        Mask.Causal => (true, 0)
+        Mask.SlidingWindow(n) => (true, n)
+    }
+    let scale = opts.scale.unwrapOr(1.0 / (dim as float32).sqrt())
+    let dims = SdpaDims { seq: 1, heads, kvHeads, dim, keyCap, keyLen: 0, causal, window, scale, cap: opts.logitCap.unwrapOr(0.0) }
+    let splits: uint = 8
+    let rows = heads
+    let buffer = alloc<T>(dev, sq.numel())
+    let partOut = alloc<float32>(dev, rows * splits * dim)
+    let partTop = alloc<float32>(dev, rows * splits)
+    let partTotal = alloc<float32>(dev, rows * splits)
+    var mem1 = Use.new()
+    let (pq, pk, pv, ps) = (mem1.read(flat(q)), mem1.read(flat(k)), mem1.read(flat(v)), mem1.read(flat(state)))
+    let (ppo, ppt, ppn) = (mem1.write(&partOut), mem1.write(&partTop), mem1.write(&partTotal))
+    mem1.send(sdpaSplitIndirectK<T, K>.on(dev).launch(gpu.Grid.groups((rows, splits), 128), (pq, pk, pv, ps, ppo, ppt, ppn, dims)))
+    var mem2 = Use.new()
+    let (rpo, rpt, rpn, po) = (mem2.read(&partOut), mem2.read(&partTop), mem2.read(&partTotal), mem2.write(&buffer))
+    mem2.send(sdpaCombineCudaK<T>.on(dev).launch(gpu.Grid.groups(rows, 128), (rpo, rpt, rpn, po, dim, splits)))
+    Some(Tensor { buffer, layout: Layout.contiguous(sq) })
 }

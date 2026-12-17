@@ -65,6 +65,9 @@ public trait Numeric: Element {
 /// Math runs in `float32` (`toFloat32` is exact for every element float)
 /// and rounds once to the element type.
 public trait Float: Numeric + gpu.Float {
+    /// Primitive compile-time tag for constant-folded kernel specialization:
+    /// 0 = float16, 1 = bfloat16, 2 = float32.
+    const FLOAT_TAG: uint32
     func store32(x: float32) -> Self.Storage
     func load32(s: Self.Storage) -> float32
 }

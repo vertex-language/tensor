@@ -114,6 +114,15 @@ kernel func unaryK<T: Element, Op: UnaryOp<T>>(a: &[T.Storage], la: &Layout, out
     }
 }
 
+/// Fast path for contiguous, zero-offset `unary`: no `&Layout` parameter or stride math.
+@groupSize(256)
+kernel func unaryContigK<T: Element, Op: UnaryOp<T>>(a: &[T.Storage], out: &mut [T.Storage], n: uint) {
+    let i = gpu.index()
+    if i < n {
+        unsafe { *out.asMutPtr().add(i) = Op.apply(*a.asPtr().add(i)) }
+    }
+}
+
 /// out[i] = Op(a[i], b[i]), with broadcasting done in the layouts.
 @groupSize(256)
 kernel func binaryK<T: Element, Op: BinaryOp<T>>(
@@ -124,6 +133,19 @@ kernel func binaryK<T: Element, Op: BinaryOp<T>>(
     let i = gpu.index()
     if i < n {
         out[i] = Op.apply(a[offsetIn(la, i)], b[offsetIn(lb, i)])
+    }
+}
+
+/// Fast path for contiguous, same-shape, zero-offset `binary` (residual add, swiglu, mul, etc.).
+@groupSize(256)
+kernel func binaryContigK<T: Element, Op: BinaryOp<T>>(
+    a: &[T.Storage],
+    b: &[T.Storage],
+    out: &mut [T.Storage], n: uint,
+) {
+    let i = gpu.index()
+    if i < n {
+        unsafe { *out.asMutPtr().add(i) = Op.apply(*a.asPtr().add(i), *b.asPtr().add(i)) }
     }
 }
 
@@ -278,4 +300,57 @@ public struct MatmulDims {
     m: uint
     k: uint
     n: uint
+}
+
+/// Fused single-token embedding lookup + cast: `out[i] = T(w[id * dim + i])`.
+@groupSize(256)
+kernel func embedOneK<T: Float, W: Float>(w: &[W.Storage], out: &mut [T.Storage], id: uint32, dim: uint) {
+    let i = gpu.index()
+    if i < dim {
+        unsafe { *out.asMutPtr().add(i) = T.store32(W.load32(*w.asPtr().add((id as uint) * dim + i))) }
+    }
+}
+
+/// Graph-capturable single-token embedding lookup reading `id = state[0]` on GPU.
+@groupSize(256)
+kernel func embedOneIndirectK<T: Float, W: Float>(w: &[W.Storage], state: &[uint32], out: &mut [T.Storage], dim: uint) {
+    let i = gpu.index()
+    if i < dim {
+        let id = unsafe { *state.asPtr() } as uint
+        unsafe { *out.asMutPtr().add(i) = T.store32(W.load32(*w.asPtr().add(id * dim + i))) }
+    }
+}
+
+/// Fused SwiGLU over concatenated `[rows, 2 * hidden]` `gateUp` tensor:
+/// `out[r, c] = silu(gateUp[r, c]) * gateUp[r, hidden + c]`.
+@groupSize(256)
+kernel func swigluSplitK<T: Float>(gateUp: &[T.Storage], out: &mut [T.Storage], hidden: uint, n: uint) {
+    let i = gpu.index()
+    if i < n {
+        let r = i / hidden
+        let c = i % hidden
+        let base = r * (hidden * 2) + c
+        unsafe {
+            let g = T.load32(*gateUp.asPtr().add(base))
+            let u = T.load32(*gateUp.asPtr().add(base + hidden))
+            *out.asMutPtr().add(i) = T.store32((g / (1.0 + (-g).exp())) * u)
+        }
+    }
+}
+
+/// Fused GeGLU (tanh approx) over concatenated `[rows, 2 * hidden]` `gateUp` tensor.
+@groupSize(256)
+kernel func gegluSplitK<T: Float>(gateUp: &[T.Storage], out: &mut [T.Storage], hidden: uint, n: uint) {
+    let i = gpu.index()
+    if i < n {
+        let r = i / hidden
+        let c = i % hidden
+        let base = r * (hidden * 2) + c
+        unsafe {
+            let g = T.load32(*gateUp.asPtr().add(base))
+            let u = T.load32(*gateUp.asPtr().add(base + hidden))
+            let gelu = 0.5 * g * (1.0 + (0.7978845608 * (g + 0.044715 * g * g * g)).tanh())
+            *out.asMutPtr().add(i) = T.store32(gelu * u)
+        }
+    }
 }

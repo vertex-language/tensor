@@ -46,8 +46,21 @@ func flights() -> &static Mutex<Flights> {
 /// How much memory launches in flight may keep from being freed. Enough for a
 /// token of a large model, and little next to its weights.
 const maxBytes: uint = 256 * 1024 * 1024
-/// How many launches may be in flight. Metal's queue takes 64 at a time.
-const maxFlights: uint = 64
+/// How many launches may be in flight. Metal's queue takes 64 at a time; CUDA
+/// streams absorb deep async pipelines without stalling mid-token.
+const maxFlightsMetal: uint = 64
+const maxFlightsCuda: uint = 1024
+
+static MAX_FLIGHTS: OnceLock<uint> = OnceLock.new()
+
+func maxFlights() -> uint {
+    *MAX_FLIGHTS.getOrInit(func() -> uint {
+        match gpu.Device.default() {
+            Ok(d) => if d.backend() == gpu.Backend.Cuda { maxFlightsCuda } else { maxFlightsMetal }
+            Err(_) => maxFlightsMetal
+        }
+    })
+}
 
 implement Flights {
     /// Takes out the oldest launch if it has finished, or after waiting for
@@ -145,7 +158,7 @@ implement Use {
                 }
             }
             while failed.isNone() {
-                let full = flying.queue.len() > maxFlights || flying.bytes > maxBytes
+                let full = flying.queue.len() > maxFlights() || flying.bytes > maxBytes
                 match flying.retire(full) {
                     Some(Ok(())) => {}
                     Some(Err(e)) => failed = Some(e)
@@ -166,6 +179,14 @@ implement Use {
 /// It is reported once, here or as a panic in the next operation. The CPU
 /// fallback runs a kernel at once, so there the operation itself panics.
 public func finishBlocking() -> Result<()> {
+    // Sync the default queue once before draining flights so every pending CUDA
+    // event is already complete and retires synchronously via `Waker.noop()`
+    // without waking the async waiter thread per flight.
+    if let Ok(dev) = gpu.Device.default() {
+        if dev.backend() == gpu.Backend.Cuda {
+            let _ = dev.defaultQueue().sync()
+        }
+    }
     var first: gpu.Result<()> = Ok(())
     {
         var flying = flights().lock()

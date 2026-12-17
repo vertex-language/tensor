@@ -39,6 +39,7 @@ implement Numeric for float16 {
 }
 
 implement Float for float16 {
+    const FLOAT_TAG: uint32 = 0
     func store32(x: float32) -> float16 { x as float16 }
     func load32(s: float16) -> float32 { s as float32 }
 }
@@ -79,6 +80,7 @@ implement Numeric for bfloat16 {
 }
 
 implement Float for bfloat16 {
+    const FLOAT_TAG: uint32 = 1
     func store32(x: float32) -> bfloat16 { x as bfloat16 }
     func load32(s: bfloat16) -> float32 { s as float32 }
 }
@@ -119,6 +121,7 @@ implement Numeric for float32 {
 }
 
 implement Float for float32 {
+    const FLOAT_TAG: uint32 = 2
     func store32(x: float32) -> float32 { x as float32 }
     func load32(s: float32) -> float32 { s as float32 }
 }
